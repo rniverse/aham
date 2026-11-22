@@ -1,7 +1,7 @@
+import { Elysia } from '@rniverse/shared/elysia';
 import { schema$session } from '@schema/api/session.schema';
 import { service$session } from '@services';
 import { metaOf, ok } from '@utils';
-import Elysia from 'elysia';
 
 export const sessionAPI = new Elysia({ prefix: '/session' })
 	.post(

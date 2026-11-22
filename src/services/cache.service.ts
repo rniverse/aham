@@ -1,6 +1,6 @@
 import { pg } from '@connections';
 import { cache_entries } from '@db/schema';
-import { and, eq, gt } from 'drizzle-orm';
+import { and, eq, gt } from '@rniverse/connectors/drizzle';
 
 async function get(key: string) {
 	const client = pg();

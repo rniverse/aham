@@ -1,8 +1,8 @@
 import { enum$error } from '@enums/errors.enum';
+import { Elysia } from '@rniverse/shared/elysia';
 import { schema$user } from '@schema/api/user.schema';
 import { AppError, service$user } from '@services';
 import { ok, sanitize } from '@utils';
-import Elysia from 'elysia';
 
 export const userAPI = new Elysia({ prefix: '/user' })
 	.get('/me', async ({ user }) => {

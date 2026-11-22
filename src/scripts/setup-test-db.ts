@@ -5,9 +5,9 @@
 // whatever migration history a previous run left behind.
 // Committed source; reads TEST_DATABASE_URL directly (a dev script, not app code).
 
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
+import { drizzle } from '@rniverse/connectors/postgres';
+import { migrate } from '@rniverse/connectors/postgres';
+import { postgres } from '@rniverse/connectors/postgres';
 
 const testUrl = process.env.TEST_DATABASE_URL;
 if (!testUrl) {

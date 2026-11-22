@@ -8,9 +8,9 @@ import {
 	users,
 	verification_tokens,
 } from '@db/schema';
+import { eq, sql } from '@rniverse/connectors/drizzle';
 import { jose } from '@rniverse/utils';
 import { utils$token } from '@utils/token.util';
-import { eq, sql } from 'drizzle-orm';
 
 export type App = Awaited<ReturnType<typeof init>>;
 

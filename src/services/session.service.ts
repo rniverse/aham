@@ -2,10 +2,10 @@ import { config } from '@config';
 import { pg } from '@connections';
 import { refresh_tokens } from '@db/schema';
 import { AppError, enum$error } from '@enums/errors.enum';
+import { and, eq, isNull } from '@rniverse/connectors/drizzle';
 import { date, log, ulid } from '@rniverse/utils';
 import type { RequestMeta } from '@utils';
 import { utils$token } from '@utils/token.util';
-import { and, eq, isNull } from 'drizzle-orm';
 import { service$blocklist } from './blocklist.service';
 
 type SessionUser = { id: string };

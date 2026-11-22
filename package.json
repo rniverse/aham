@@ -16,15 +16,9 @@
 		"test:watch": "NODE_ENV=test bun test --watch"
 	},
 	"dependencies": {
-		"@elysiajs/cors": "^1.4.2",
-		"@elysiajs/openapi": "^1.4.16",
 		"@rniverse/connectors": "github:rniverse/connectors#dist",
 		"@rniverse/shared": "github:rniverse/shared#dist",
-		"@rniverse/utils": "github:rniverse/utils#dist",
-		"@valibot/to-json-schema": "^1.8.0",
-		"drizzle-orm": "^0.45.3",
-		"elysia": "^1.4.30",
-		"postgres": "^3.4.9"
+		"@rniverse/utils": "github:rniverse/utils#dist"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.5.14",

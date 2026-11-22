@@ -3,8 +3,7 @@ import { wellknownAPI } from '@api/public/wellknown.api';
 import { config } from '@config';
 import { connections } from '@connections';
 import { BOOTSTRAP_ERRORS } from '@enums/errors.enum';
-import { boot, createApp, listen } from '@rniverse/shared/bootstrap';
-import Elysia from 'elysia';
+import { boot, createApp, Elysia, listen } from '@rniverse/shared/elysia';
 
 export const init = async () => {
 	await connections().init();

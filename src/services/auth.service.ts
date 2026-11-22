@@ -2,12 +2,11 @@ import { config } from '@config';
 import { pg } from '@connections';
 import { verification_tokens } from '@db/schema';
 import { AppError, enum$error } from '@enums/errors.enum';
+import { and, eq, gt, isNull } from '@rniverse/connectors/drizzle';
 import { date, log, ulid } from '@rniverse/utils';
 import { password as utils$password } from '@rniverse/utils/password';
 import type { RequestMeta } from '@utils';
-import { type AccessTokenPayload, utils$token } from '@utils/token.util';
-import { and, eq, gt, isNull } from 'drizzle-orm';
-import { service$blocklist } from './blocklist.service';
+import { utils$token } from '@utils/token.util';
 import { service$cache } from './cache.service';
 import { service$invite } from './invite.service';
 import { service$notify } from './notify.service';
@@ -240,32 +239,4 @@ const oauth = {
 	},
 };
 
-// --- token verification, used by the protected-route guards -------------
-
-async function verify(input: {
-	token?: string;
-	user?: AccessTokenPayload;
-	strict?: boolean;
-}) {
-	let payload = input.user;
-
-	if (!payload) {
-		if (!input.token) throw new AppError(enum$error.key.INVALID_TOKEN);
-		try {
-			payload = await utils$token.verify(input.token);
-		} catch {
-			throw new AppError(enum$error.key.INVALID_TOKEN);
-		}
-	}
-
-	if (input.strict) {
-		const isBlocked =
-			(await service$blocklist.family.check(payload.fid)) ||
-			(await service$blocklist.user.check(payload.sub));
-		if (isBlocked) throw new AppError(enum$error.key.INVALID_TOKEN);
-	}
-
-	return payload;
-}
-
-export const service$auth = { signin, password, oauth, verify };
+export const service$auth = { signin, password, oauth };

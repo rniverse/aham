@@ -16,6 +16,9 @@ export const config = Object.freeze({
 			get url() {
 				return env.required('NOTIFY_SERVICE_URL', 'http://localhost:3001');
 			},
+			get health() {
+				return env.get('NOTIFY_HEALTH_PATH', '/api/health/ready');
+			},
 		},
 	},
 

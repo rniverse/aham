@@ -1,8 +1,8 @@
 import { guard } from '@middlewares/auth.middleware';
+import { Elysia } from '@rniverse/shared/elysia';
 import { schema$auth } from '@schema/api/auth.schema';
 import { service$auth, service$invite } from '@services';
 import { ok, sanitize } from '@utils';
-import Elysia from 'elysia';
 
 export const authAPI = new Elysia({ prefix: '/auth' })
 	.post(

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { pg } from '@connections';
 import { invites, oauth_accounts, users } from '@db/schema';
-import { eq } from 'drizzle-orm';
+import { eq } from '@rniverse/connectors/drizzle';
 import {
 	call,
 	getApp,

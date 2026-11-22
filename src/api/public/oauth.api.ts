@@ -1,8 +1,8 @@
 import { config } from '@config';
+import { Elysia } from '@rniverse/shared/elysia';
 import { schema$oauth } from '@schema/api/oauth.schema';
 import { AppError, service$auth } from '@services';
 import { metaOf, ok } from '@utils';
-import Elysia from 'elysia';
 
 export const oauthAPI = new Elysia({ prefix: '/oauth' })
 	.get(

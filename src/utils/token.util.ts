@@ -19,20 +19,6 @@ async function sign(payload: AccessTokenPayload) {
 		.sign(privateKey);
 }
 
-async function verify(token: string) {
-	// Signature + expiry only — no blocklist/DB lookup here. `algorithms` is
-	// pinned explicitly so a tampered header can't switch to a weaker alg.
-	const { payload } = await jose.jwtVerify<AccessTokenPayload>(
-		token,
-		publicKey,
-		{
-			algorithms: ['RS256'],
-			issuer: config.url.auth,
-		},
-	);
-	return payload;
-}
-
 async function jwks() {
 	const jwk = await jose.exportJWK(publicKey);
 	return {
@@ -42,7 +28,6 @@ async function jwks() {
 
 export const utils$token = {
 	sign,
-	verify,
 	jwks,
 	random: randomToken,
 	digest: sha256hex,

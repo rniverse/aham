@@ -1,6 +1,5 @@
 import { config } from '@config';
-import { cors } from '@elysiajs/cors';
-import Elysia from 'elysia';
+import { cors, Elysia } from '@rniverse/shared/elysia';
 import { protectedAPI } from './protected';
 import { publicAPI } from './public';
 

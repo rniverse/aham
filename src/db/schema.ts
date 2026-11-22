@@ -4,7 +4,7 @@ import {
 	text,
 	timestamp,
 	unique,
-} from 'drizzle-orm/pg-core';
+} from '@rniverse/connectors/drizzle/pg-core';
 
 export const users = pgTable('users', {
 	id: text('id').primaryKey(),

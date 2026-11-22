@@ -2,8 +2,8 @@ import { describe, expect, it } from 'bun:test';
 import { pg } from '@connections';
 import { invites } from '@db/schema';
 import { enum$error } from '@enums/errors.enum';
+import { eq } from '@rniverse/connectors/drizzle';
 import { service$session } from '@services';
-import { eq } from 'drizzle-orm';
 import {
 	call,
 	expiredAccessToken,
