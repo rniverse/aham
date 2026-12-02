@@ -106,9 +106,14 @@ to get wrong.
 `domain/entity/verb`, fully nested by sub-entity, verb last:
 `auth/signin`, `auth/invite`, `auth/invite/revoke`, `auth/signup`
 (explicitly **not** `login`/`register`), `auth/password/forgot`,
-`auth/password/reset`, `auth/password/change`, `auth/oauth/:provider/start`,
-`auth/oauth/:provider/callback`, `auth/oauth/exchange`, `user/me`,
-`user/username/change`, `session/refresh`, `session/revoke`.
+`auth/password/reset`, `auth/password/change`, `oauth/:provider/start`,
+`oauth/:provider/callback`, `oauth/exchange`, `user/me`,
+`user/change/username`, `session/refresh`, `session/revoke`.
+
+**Exceptions to verb-last:** OAuth routes sit under their own top-level
+`oauth/` domain, not `auth/oauth/`. `user/change/username` puts the verb
+before the field, mirroring the `user.change.username()` method grouping
+below.
 
 **Exception:** `/.well-known/jwks.json` stays at that exact literal path,
 at the domain root, not under `/api` and not renamed to fit the convention
@@ -124,7 +129,7 @@ Dot-composed, mirroring the route nesting, camelCase-free —
 
 **Exception — grouped by verb, not by route, once a domain has 2+ sibling
 operations under the same verb:** `user.change.username()` /
-`user.change.password()` (route is `user/username/change`, method nesting
+`user.change.password()` (route is `user/change/username`, method nesting
 is `change.{username,password}` so both changeable fields sit together);
 `session.revoke.token()` / `session.revoke.family()` / `session.revoke.user()`
 (one route, `session/revoke`, but three distinct revocation scopes as
@@ -141,17 +146,17 @@ api/index.ts               — consolidator: cors, mounts public + protected
 services/*.service.ts      — auth, invite, user, session, cache, blocklist, notify
 services/oauth/base.service.ts       — composable builder
 services/oauth/<provider>.service.ts — config + profile mapping only
-utils/*.util.ts             — token, password, duration (stateless, no DB, no AppError)
-utils/index.ts               — request/response helpers: ipOf/userAgentOf/metaOf, sanitize (via `_.omit`), ok()
+utils/token.util.ts         — sign, jwks, random, digest (stateless, no DB, no AppError); password hashing and duration parsing come from `@rniverse/utils`
+utils/index.ts               — request/response helpers: ipOf/userAgentOf/metaOf; re-exports sanitize, ok(), mask from `@rniverse/utils`
 db/schema.ts                 — table defs only; no db/index.ts, no db() accessor
 connections/postgres.connection.ts — the one external connector aham owns directly
 connections/index.ts           — lifecycle (init/close/health/status) + pg()/http() (`http().get('notify')` is the named client to the `notify` service, see §2)
 enums/*.enum.ts + index.ts       — errors
 schema/fields.ts               — shared valibot field pipes (email, password, username, name)
 schema/api/*.schema.ts + index.ts — valibot request schemas (auth, oauth, session, user)
-schema/guard.schema.ts             — Bearer-scheme header schemas (required + soft) for the auth guards
-middlewares/auth.middleware.ts     — auth guard (soft / base / strict); request-logging is now `@rniverse/shared`'s, see §2
+middlewares/auth.middleware.ts     — auth guard (soft / base / strict) via `@rniverse/shared/auth` + `middleware.auth()`; request-logging is now `@rniverse/shared`'s, see §2
 scripts/generate-keys.ts             — committed source; prints keys, writes nothing
+scripts/setup-test-db.ts             — committed source; resets the `auth_test` database (§14)
 ```
 
 `pg()` (not `postgres()`) was the deliberate choice for the query-instance
@@ -273,16 +278,16 @@ chronologically.
   `user:` key shapes stay inside that service; callers never format keys.
   Built on `service$cache` (Postgres-backed today, Redis planned later — the
   swap only touches `cache.service.ts`, nothing above it).
-- **`verify({ token?, user?, strict? })`:**
-  - Default (`strict` omitted/false): signature + expiry + issuer check
-    only. This is what ordinary protected routes use.
-  - `strict: true`: additionally checks the blocklist (`fid:` and
-    `user:` keys). Reserved for sensitive flows.
-  - `user` (a pre-verified payload) may be passed instead of `token`: the
-    signature/expiry decode is then skipped and only the strict checks run.
-    This lets `guard.strict` reuse the payload `guard.base` already
-    verified, rather than decoding the same JWT twice.
-  - Always throws `AppError('INVALID_TOKEN')` on any failure — deliberately
+- **Verification:** a `createAuth()` verifier from `@rniverse/shared/auth`,
+  configured in `auth.middleware.ts` with aham's own public key (no HTTP
+  call to itself), `issuer: config.url.auth`, and a `check` function that
+  looks up the blocklist (`fid:` and `user:` keys).
+  - Non-strict: signature + expiry + issuer check only. This is what
+    ordinary protected routes use.
+  - Strict: additionally runs `check`. Reserved for sensitive flows.
+  - Strict reuses the payload `guard.base` already verified rather than
+    decoding the same JWT twice.
+  - Any token failure maps to `AppError('INVALID_TOKEN')` — deliberately
     the *same* error regardless of which specific case triggered it
     (expired signature, revoked-token reuse, blocklist hit), so a client
     (or attacker) can't distinguish "your token expired" from "we detected
@@ -295,9 +300,8 @@ chronologically.
   - `guard.base` — requires a valid token (`UNAUTHORIZED` if absent,
     `INVALID_TOKEN` if bad); non-strict. Mounted once at the protected
     router root.
-  - `guard.strict` — runs after `base`, adds the blocklist check by
-    passing the already-verified `user` to `verify({ user, strict: true })`.
-    Applied to `auth/password/change` specifically.
+  - `guard.strict` — runs after `base`, adds the blocklist check on the
+    already-verified `user`. Applied to `auth/password/change` specifically.
 
 ## 7. Signup, invite & password lifecycle
 
@@ -331,7 +335,7 @@ control — there is no separate email-verification step or endpoint.
 - **`auth/signup` `{ token, name, username?, password }`** consumes a
   `pending`, non-expired invite (else `INVITE_TOKEN_INVALID`, 401):
   - `name` is **required**; `username` is **optional** (settable later,
-    once, via `user/username/change`); `password` is required.
+    once, via `user/change/username`); `password` is required.
   - Creates the user with `email` taken from the invite and
     `email_verified_at` set to now (the link proved inbox control).
   - Marks the invite `status: 'accepted'`, sets `accepted_at` and
@@ -362,7 +366,7 @@ control — there is no separate email-verification step or endpoint.
 ### Username
 
 - `username` is set at most once. It may be omitted at `auth/signup` and
-  supplied later through **`user/username/change` `{ username }`**
+  supplied later through **`user/change/username` `{ username }`**
   (protected). That route only writes when the current value is null;
   once set, it throws `USERNAME_ALREADY_SET` (409). There is no rename
   path.
@@ -380,7 +384,7 @@ control — there is no separate email-verification step or endpoint.
   `client` objects, `mapper.profile()` rather than a bare `mapProfile`
   function, per explicit request.
 - **`start()` returns JSON, it doesn't redirect itself.** `GET
-  auth/oauth/:provider/start` responds
+  oauth/:provider/start` responds
   `{ ok: true, data: { redirect: <provider-auth-url> } }` (the normal
   envelope, §10) rather than issuing an HTTP 302; the caller (browser or
   app) navigates there itself. This is a change from the original "redirect
@@ -418,7 +422,7 @@ control — there is no separate email-verification step or endpoint.
   a short-lived (60s), single-use random code (`oauth:exchange:{code}`,
   written via the same collision-checked acquire-and-retry loop as the CSRF
   state) and redirects with only that code; a separate `POST
-  auth/oauth/exchange` trades the code for the real tokens via an atomic
+  oauth/exchange` trades the code for the real tokens via an atomic
   pop, so a code can be redeemed at most once. This addition wasn't
   explicitly requested — it was made unilaterally as a security correction
   while implementing the callback route, and is called out here for
@@ -435,13 +439,14 @@ control — there is no separate email-verification step or endpoint.
 | `POST auth/password/forgot` | public | Silently no-ops on unknown email |
 | `POST auth/password/reset` | public | Revokes all sessions |
 | `POST auth/password/change` | protected (strict) | Leaves sessions alone |
-| `GET auth/oauth/:provider/start` | public | Returns `{ ok: true, data: { redirect: <provider-url> } }` (JSON, no 302); optional `?redirect=<url>` sets where the callback lands on success |
-| `GET auth/oauth/:provider/callback` | public | Redirects to the `redirect` given at `start` (else `CLIENT_URL`) with `?code=...`; failures always redirect to `CLIENT_URL?error=...` |
-| `POST auth/oauth/exchange` | public | One-time code → real tokens |
+| `GET oauth/:provider/start` | public | Returns `{ ok: true, data: { redirect: <provider-url> } }` (JSON, no 302); optional `?redirect=<url>` sets where the callback lands on success |
+| `GET oauth/:provider/callback` | public | Redirects to the `redirect` given at `start` (else `CLIENT_URL`) with `?code=...`; failures always redirect to `CLIENT_URL?error=...` |
+| `POST oauth/exchange` | public | One-time code → real tokens |
 | `GET user/me` | protected | Full profile minus `hash` |
-| `POST user/username/change` | protected | `{ username }`; set-once, 409 if already set |
+| `POST user/change/username` | protected | `{ username }`; set-once, 409 if already set |
 | `POST session/refresh` | public | Refresh token in **request body**, not a cookie — chosen so non-browser consumers (mobile apps, other backend services) can use it too; this was a default made without explicit confirmation and flagged as such at the time |
 | `POST session/revoke` | public | Refresh token in request body |
+| `GET health/live`, `health/ready`, `health/details` | public | From `@rniverse/shared`'s `plugin.health()`. Readiness fails only on required connections (Postgres); `notify` shows in `details` only |
 | `GET /.well-known/jwks.json` | public | Root path — see §4 exception |
 
 ## 10. Error handling & response envelope
@@ -489,7 +494,7 @@ override `process.env` after import).
 **Durations:** token lifetimes that aren't a plain day-count are given as a
 compact string — `<integer><unit>`, unit one of `s m h d w y` (no months,
 no long-form words), e.g. `10s`, `1d`, `1w`, `10y`. `1y` is exactly `365d`.
-`utils/duration.util.ts` parses it to seconds; `config.invite.ttl` returns
+`duration.toSeconds()` from `@rniverse/utils` parses it to seconds; `config.invite.ttl` returns
 that number. `ACCESS_TOKEN_TTL` keeps its own raw string (parsed by `jose`),
 `REFRESH_TOKEN_TTL_DAYS` stays a bare integer.
 
@@ -514,7 +519,12 @@ access path moved.
 `http://localhost:3001`) → `config.services.notify.url`, wired into
 `createRegistry`'s `http:` array as the named client `'notify'`
 (`connections/index.ts`). `service$notify.send()` looks it up via
-`http().get('notify')` — see §2.
+`http().get('notify')` — see §2. `NOTIFY_HEALTH_PATH` (default
+`/api/health/ready`) → `config.services.notify.health`, the path the
+registry probes for `health/details`.
+
+**Server:** `PORT` (default `3000`, clamped 1–65535) and `HOST` (default
+`0.0.0.0`) → `config.server`, passed to `boot()` in `src/index.ts`.
 
 ## 13. Deliberately deferred (not built, not in scope for this version)
 
@@ -523,8 +533,7 @@ access path moved.
 - A `worker.ts` background process (e.g. for sweeping expired
   `cache_entries` rows)
 - Rate limiting on `signin`/`signup`/`invite` — note `auth/invite` is a
-  public, unauthenticated endpoint that provisions rows and (eventually)
-  sends mail
+  public, unauthenticated endpoint that provisions rows and sends mail
 - Bulk invite — `auth/invite` takes one email; a dedicated
   `auth/invite/bulk` with a partial-success response is the intended path
   if one-shot bulk is ever needed
@@ -549,9 +558,9 @@ script must fire).
   (no-op when already in sync); `setup-test-db.ts` then creates the
   `auth_test` database if missing, drops its `public` / `drizzle` schemas,
   and re-applies the migrations via drizzle's programmatic migrator — a
-  clean deterministic reset each run. `src/db/migrations` and `src/scripts`
-  are both git-ignored, so this pipeline never assumes either survived a
-  fresh checkout.
+  clean deterministic reset each run. `src/db/migrations` is git-ignored, so
+  this pipeline never assumes it survived a fresh checkout; `src/scripts` is
+  committed.
 - `.env.test` (git-ignored, loaded on top of `.env` because the `test` script
   sets `NODE_ENV=test`) redirects only `DATABASE_URL` to `auth_test` and sets
   `LOG_LEVEL=silent`.
@@ -586,10 +595,10 @@ script must fire).
 
 - **§6, `verify` strict mode** — *resolved in the invite-flow revision.*
   `password/change` now runs under `guard.strict`, which passes the
-  already-verified `user` to `verify({ user, strict: true })`. The guard
+  already-verified `user` through the blocklist `check`. The guard
   split (`soft` / `base` / `strict`) is the mechanism that lets that one
   route opt in without a strict check leaking onto every protected route.
-- **§10, response envelope** — *resolved.* `GET auth/oauth/:provider/start`
+- **§10, response envelope** — *resolved.* `GET oauth/:provider/start`
   used to return `{ redirect: url }` directly, unlike every other
   successful response. Now wrapped in `ok()` like the rest:
   `{ ok: true, data: { redirect: url } }`.
