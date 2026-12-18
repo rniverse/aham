@@ -22,9 +22,9 @@ bun run test:watch
 NODE_ENV=test bun test tests/api/auth.public.test.ts   # single file
 ```
 
-`pretest` regenerates migrations and resets the `auth_test` database to a clean state — always use `bun run test`, not bare `bun test`.
+`pretest` regenerates migrations and resets the `aham_test` database to a clean state — always use `bun run test`, not bare `bun test`.
 
-`.env.test` (git-ignored) must exist alongside `.env` and must set `DATABASE_URL` to the `auth_test` database and `LOG_LEVEL=silent`.
+`.env.test` (git-ignored) must exist alongside `.env` and must set `DATABASE_URL` to the `aham_test` database and `LOG_LEVEL=silent`.
 
 ## Architecture
 
@@ -73,22 +73,22 @@ Three Elysia plugins in `middlewares/auth.middleware.ts`, built by `middleware.a
 
 - `guard.soft` — no token or invalid token both resolve to `user: undefined`; never throws. Used by `auth/invite` (behaves differently when signed in but doesn't require it).
 - `guard.base` — requires valid token; non-strict (no blocklist check). Mounted once at the protected router root.
-- `guard.strict` — reuses `base`'s already-verified `user` and adds a blocklist check. Applied only to `auth/password/change`.
+- `guard.strict` — reuses `base`'s already-verified `user` and adds a blocklist check. Applied to the irreversible routes: `auth/password/change`, `auth/invite/revoke`, `user/change/username`.
 
 ### Token mechanics
 
-- **Access token:** RS256, 15-min TTL, claims `{ sub, fid }`. Never individually revocable — stateless by design.
-- **Refresh token:** raw random value (SHA-256 hashed before storage, never stored raw). Rotation on every `session/refresh` call; reuse of an already-rotated token immediately revokes the entire family and adds `blocklist:fid:{family_id}` to the cache for 24 h.
+- **Access token:** RS256, 15-min TTL, claims `{ sub, fid }`. Never individually revocable — stateless by design; strict routes refuse it once its family is blocklisted (reuse kill, logout, password reset).
+- **Refresh token:** raw random value (SHA-256 hashed before storage, never stored raw). Rotation on every `session/refresh` call; claim + issue + `replaced_by` run in one transaction. Reuse of an already-rotated token revokes the entire family and adds `blocklist:fid:{family_id}` to the cache for 24 h — unless it was rotated less than 30 s ago (a concurrent refresh), which only gets a 401.
 - **Verification:** signature + expiry + issuer for every guard; `guard.strict` additionally runs the verifier's `check` (blocklisted family or user). A bad token always maps to the same `INVALID_TOKEN` error regardless of which check failed.
 - JWT keys are provided as base64-encoded PEM via `JWT_PRIVATE_KEY` / `JWT_PUBLIC_KEY` env vars. Use `bun run generate-keys` to generate them.
 
 ### OAuth flow
 
-`oauth$base.create(config)` in `services/oauth/base.service.ts` is the composable builder — provider files supply only their URLs, credentials, and a `mapper.profile()` function. CSRF state is cached for 10 min (single-use). Tokens never appear in the callback redirect URL; instead, `callback()` stashes them behind a 60-second single-use code that `POST /api/oauth/exchange` trades for the real tokens.
+`oauth$base.create(config)` in `services/oauth/base.service.ts` is the composable builder — provider files supply only their URLs, credentials, and a `mapper.profile()` function. CSRF state is cached for 10 min (single-use) and bound to the browser by the `aham_oauth_state` cookie set at `/start`; providers with `pkce: true` (Google) use PKCE S256. The provider's `sub` decides who signs in (linked account first; email only for a first-time identity, verified, NFC + lowercased, create + link in one transaction). Tokens never appear in the callback redirect URL and are never stored: `callback()` stores only `{ userId, ip, userAgent }` behind a 60-second single-use code, and `POST /api/oauth/exchange` mints the session.
 
 ### Cache / blocklist
 
-`service$cache` is a Postgres-backed key/value store (`cache_entries` table) intended to be swappable for Redis later — only `cache.service.ts` would change. `service$blocklist` is a thin wrapper over `service$cache` that manages key shapes; callers never format keys directly.
+`service$cache` is a Postgres-backed key/value store (`cache_entries` table) intended to be swappable for Redis later — only `cache.service.ts` would change. `service$blocklist` is a thin wrapper over `service$cache` that manages key shapes; callers never format keys directly. Every `acquire` sweeps up to 100 expired rows.
 
 ### Path aliases
 

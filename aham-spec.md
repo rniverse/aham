@@ -156,7 +156,7 @@ schema/fields.ts               — shared valibot field pipes (email, password, 
 schema/api/*.schema.ts + index.ts — valibot request schemas (auth, oauth, session, user)
 middlewares/auth.middleware.ts     — auth guard (soft / base / strict) via `@rniverse/shared/auth` + `middleware.auth()`; request-logging is now `@rniverse/shared`'s, see §2
 scripts/generate-keys.ts             — committed source; prints keys, writes nothing
-scripts/setup-test-db.ts             — committed source; resets the `auth_test` database (§14)
+scripts/setup-test-db.ts             — committed source; resets the `aham_test` database (§14)
 ```
 
 `pg()` (not `postgres()`) was the deliberate choice for the query-instance
@@ -240,8 +240,10 @@ chronologically.
   as an unused surface rather than carried "just in case" for a downstream
   consumer. Never individually revocable — deliberately stateless, since a
   per-token revocation list would defeat the purpose of using JWTs at all
-  (it would make every verification stateful again). A stolen access
-  token's maximum lifetime is capped at 15 minutes by expiry alone.
+  (it would make every verification stateful again). Ordinary routes cap a
+  stolen access token's life at 15 minutes by expiry alone; strict routes
+  (below) also refuse a token whose family was blocklisted by a reuse kill,
+  a logout (`session/revoke`) or a password reset.
 - **Refresh token:** a random, cryptographically secure value
   (`crypto.getRandomValues`, not `Math.random` — `@rniverse/utils`'s own
   `random.ts` was explicitly rejected for this because it's `Math.random`-based
@@ -263,6 +265,10 @@ chronologically.
   Every token-issuing endpoint (`signin`, `signup`, `session/refresh`,
   `oauth/exchange`) returns just `tokens` = `{ accessToken, refreshToken }`;
   the row id is never exposed.
+- **Rotation is atomic:** the claim (conditional `UPDATE … SET
+  revoked_at`), the new row and the `replaced_by` link happen in one
+  transaction, so a concurrent refresh that loses the race sees the
+  finished rotation, never a half-done one.
 - **Reuse detection:** if a refresh token is presented that's already
   `revoked_at`, that's treated as reuse of an already-rotated token —
   either a client bug or a stolen copy racing the legitimate one. The
@@ -270,11 +276,19 @@ chronologically.
   second occurrence" — the immediate option was the explicit choice), and
   `blocklist:fid:{family_id}` is set for 24 hours (chosen as a buffer
   comfortably longer than any already-issued access token's 15-minute
-  life).
+  life). **Grace window:** a token rotated (`replaced_by` set) less than
+  30 seconds ago only gets `INVALID_TOKEN` — that is a concurrent refresh
+  (two tabs, a retried request) losing the race, and killing the family
+  would log out the winner too.
+- **Logout (`session/revoke`)** revokes the token's family and blocklists
+  it for the access-token lifetime (+1 min). **Password reset** revokes
+  every refresh token of the user and blocklists every family that minted
+  an access token within that lifetime; new sign-ins start new families.
 - **Blocklist / kill-switch:** `service$blocklist` is split by subject —
   `family.add`/`family.check` (kill / test one session lineage) and
   `user.add`/`user.check` (every session for a user; `user.add` is the
-  kill-switch primitive, no route wired yet). The `blocklist:` / `fid:` /
+  kill-switch primitive, no route wired yet — it blocks *every* token of
+  the user, new ones included, so reset uses family blocks instead). The `blocklist:` / `fid:` /
   `user:` key shapes stay inside that service; callers never format keys.
   Built on `service$cache` (Postgres-backed today, Redis planned later — the
   swap only touches `cache.service.ts`, nothing above it).
@@ -301,7 +315,9 @@ chronologically.
     `INVALID_TOKEN` if bad); non-strict. Mounted once at the protected
     router root.
   - `guard.strict` — runs after `base`, adds the blocklist check on the
-    already-verified `user`. Applied to `auth/password/change` specifically.
+    already-verified `user`. Applied to the routes that act irreversibly
+    for the account: `auth/password/change`, `auth/invite/revoke` and
+    `user/change/username`.
 
 ## 7. Signup, invite & password lifecycle
 
@@ -313,29 +329,42 @@ control — there is no separate email-verification step or endpoint.
 
 - **`auth/invite` `{ email }`** creates one `invites` row (`status:
   'pending'`), stores only the hash of a random token, and emails the link
-  (`CLIENT_URL?token=…`) via `service$notify`. It returns `{ email,
-  expiresAt }`. It never issues session tokens and never creates a user.
+  (`CLIENT_URL` with `token` added to its query) via `service$notify`. It
+  returns `{ email, expiresAt }`. It never issues session tokens and never
+  creates a user.
   - The route uses `guard.soft`: called with a valid session it sets
     `invited_by` to the caller; called anonymously it's self-signup and
     `invited_by` is null.
   - **Single email per request** — no array/bulk form. A caller inviting
     several people sends several requests; a dedicated `auth/invite/bulk`
     is the intended path if one-shot bulk is ever needed (deferred, §13).
-  - If a **user** already exists for that email → `EMAIL_ALREADY_EXISTS`
-    (409).
+  - If a **user** already exists for that email, nothing is created or
+    sent, and the response is the usual `{ email, expiresAt }` — the public
+    route must not reveal which addresses have accounts.
   - If a **non-expired `pending` invite** already exists for that email →
-    `INVITE_ALREADY_PENDING` (409). If the prior invite is expired, a
-    fresh row is issued and the old one is flipped to `expired` (its
-    expiry is never bumped in place).
-- **`auth/invite/revoke` `{ email }`** — protected (`guard.base`),
+    `INVITE_ALREADY_PENDING` (409). A partial unique index
+    (`invites_email_pending_unique`, `email` where `status = 'pending'`)
+    enforces this, so concurrent invites can't both get in. If the prior
+    invite is expired, it is flipped to `expired` and a fresh row is
+    issued (its expiry is never bumped in place).
+  - If the email can't be sent (notify down), the new row is deleted (so a
+    retry isn't blocked) and the response is still 200, the same as for a
+    registered address.
+- **`auth/invite/revoke` `{ email }`** — protected (`guard.strict`),
   owner-only. Flips a row to `status: 'revoked'` where `email` matches,
   `invited_by` is the caller, and `status` is `pending`. Anything else
   (no such row, not the owner, already accepted/expired/revoked) →
   `NOT_FOUND` (404), so ownership isn't disclosed.
 - **`auth/signup` `{ token, name, username?, password }`** consumes a
-  `pending`, non-expired invite (else `INVITE_TOKEN_INVALID`, 401):
-  - `name` is **required**; `username` is **optional** (settable later,
-    once, via `user/change/username`); `password` is required.
+  `pending`, non-expired invite (else `INVITE_TOKEN_INVALID`, 401). The
+  token is checked before the password is hashed, so a bad token costs no
+  argon2 hash:
+  - `name` is **required** (≤64; letters of any script with their marks,
+    digits, words joined by one space, `.`, `-` or apostrophe; stored NFC);
+    `username` is **optional** (settable later, once, via
+    `user/change/username`); `password` is required (8–128, NFC — signin
+    and `current` are NFC-normalized too, so the same passphrase typed on
+    another keyboard still matches).
   - Creates the user with `email` taken from the invite and
     `email_verified_at` set to now (the link proved inbox control).
   - Marks the invite `status: 'accepted'`, sets `accepted_at` and
@@ -352,9 +381,14 @@ control — there is no separate email-verification step or endpoint.
   *account* isn't usable yet). In practice the only way to hold an
   unverified account is an OAuth sign-in whose provider did not confirm
   the email.
-- **Password reset revokes every session** (`session.revoke.user()`) —
+- **Password reset revokes every session** (`session.revoke.user()`,
+  refresh tokens *and* live access tokens on strict routes) —
   security-sensitive: an attacker with a live stolen session shouldn't
-  survive the legitimate user "securing" the account.
+  survive the legitimate user "securing" the account. Using one reset link
+  retires every other unused one.
+- **`password/forgot` answers the same for every address**: 200 for an
+  unknown one, and 200 for a real one even if the email can't be sent (the
+  unsent token is deleted and the failure logged).
 - **Password change revokes nothing** — deliberately asymmetric with
   reset; changing a password you already know shouldn't log out your other
   own devices. The route additionally uses `guard.strict` (§6).
@@ -367,7 +401,7 @@ control — there is no separate email-verification step or endpoint.
 
 - `username` is set at most once. It may be omitted at `auth/signup` and
   supplied later through **`user/change/username` `{ username }`**
-  (protected). That route only writes when the current value is null;
+  (protected, strict). That route only writes when the current value is null;
   once set, it throws `USERNAME_ALREADY_SET` (409). There is no rename
   path.
 
@@ -380,7 +414,7 @@ control — there is no separate email-verification step or endpoint.
   Composition was chosen explicitly over class inheritance because nothing
   else in the codebase uses classes.
 - **Config shape:** `{ url: { authorize, token, userinfo, redirect },
-  client: { id, secret }, scope, mapper: { profile } }` — nested `url`/
+  client: { id, secret }, scope, pkce, mapper: { profile } }` — nested `url`/
   `client` objects, `mapper.profile()` rather than a bare `mapProfile`
   function, per explicit request.
 - **`start()` returns JSON, it doesn't redirect itself.** `GET
@@ -394,36 +428,60 @@ control — there is no separate email-verification step or endpoint.
   `?redirect=<url>` query param. When present, it's threaded through the
   cached CSRF state and, on a successful `callback()`, used as the base URL
   for the final redirect (`?code=...` appended) instead of the default
-  `CLIENT_URL`. The error path (state mismatch, token-exchange failure,
-  etc.) has no state to recover a custom redirect from, so it always falls
-  back to `CLIENT_URL?error=...`.
+  `CLIENT_URL`. Its origin must be in `OAUTH_REDIRECT_ORIGINS` (default:
+  `CLIENT_URL`'s origin), else `start` answers 400
+  `OAUTH_REDIRECT_NOT_ALLOWED`. The error path (state mismatch, provider
+  error, token-exchange failure, etc.) always falls back to
+  `CLIENT_URL?error=...`.
 - **CSRF protection:** `start()` generates a `state` value; it's cached
-  (`oauth:state:{state}` → `{ provider, redirect }` JSON, 10-minute TTL,
+  (`oauth:state:{state}` → `{ provider, redirect, verifier }` JSON, 10-minute TTL,
   written via a collision-checked acquire-and-retry loop — see `service$cache.acquire`)
   before the route hands the provider URL back to the caller. `callback()`
   looks the state up via an atomic pop (one delete-and-return call, not a
   get followed by a separate delete), rejects with `OAUTH_STATE_MISMATCH`
   if missing or the provider doesn't match, and — since popping already
   removed it — the same state can never be presented twice.
-- **Account linking:** if an OAuth callback's email matches an existing
-  user, the OAuth account is auto-linked to it — **only if the provider
-  confirms the email is verified** (`profile.emailVerified`); otherwise
-  `OAUTH_EMAIL_UNVERIFIED`. Without this check, a provider with looser
-  email verification could be used to claim someone else's existing
-  account.
+- **State bound to the browser:** `start` also sets the state as a cookie
+  (`aham_oauth_state`, HttpOnly, SameSite=Lax, `Path=/api/oauth`, 10 min,
+  Secure outside `NODE_ENV=test`); the callback requires the cookie to
+  equal `state` and clears it. Without this, an attacker could send a
+  victim's browser to a callback URL with the attacker's own state and
+  code (login CSRF). The client must therefore call `start` with
+  credentials (`fetch(…, { credentials: 'include' })`) from an origin in
+  `CORS_ORIGINS`, and aham must be same-site with the client.
+- **PKCE (S256):** for providers with `pkce: true` (Google), `start` sends
+  a `code_challenge` and the callback sends the matching `code_verifier`,
+  kept server-side in the cached state.
+- **Provider errors:** a callback with `?error=…` (the user cancelled) or
+  without a `code` redirects to `CLIENT_URL?error=OAUTH_PROVIDER_ERROR`
+  (after consuming the state), not a 422.
+- **Who signs in:** the provider's account id (`sub`) decides first. A
+  `(provider, sub)` already in `oauth_accounts` signs in as the user it is
+  linked to, whatever email the provider reports now — so a changed
+  provider email neither creates an orphan account nor reaches anyone
+  else's. Only an identity seen for the first time looks at the email
+  (NFC + lowercased), and only if the provider confirms it is verified
+  (`profile.emailVerified`, else `OAUTH_EMAIL_UNVERIFIED`): it links to the
+  account with that address, or creates one, in one transaction. Two
+  concurrent first sign-ins: the loser retries the lookup once and signs
+  in as the winner's user.
 - **Profile fields:** `mapper.profile()` also yields a display `name`,
-  stored on `users.name` when the OAuth path creates the user.
+  stored on `users.name` when the OAuth path creates the user — if it
+  passes the signup `name` rules; otherwise `null`.
 - **Pending invites:** when an OAuth callback creates a *new* user, any
   `pending` invite for that email is flipped to `expired` — the account
   now exists, so the outstanding link is dead.
 - **Tokens never appear in the callback redirect URL.** A raw access/
   refresh pair in a URL would leak into browser history, server logs, and
-  `Referer` headers. Instead, `callback()` stashes the issued tokens behind
-  a short-lived (60s), single-use random code (`oauth:exchange:{code}`,
+  `Referer` headers. Instead, `callback()` stores only the session
+  parameters (`{ userId, ip, userAgent }` — never a token) behind a
+  short-lived (60s), single-use random code (`oauth:exchange:{code}`,
   written via the same collision-checked acquire-and-retry loop as the CSRF
   state) and redirects with only that code; a separate `POST
-  oauth/exchange` trades the code for the real tokens via an atomic
-  pop, so a code can be redeemed at most once. This addition wasn't
+  oauth/exchange` pops the code (atomic, so it can be redeemed at most
+  once) and only then issues the session. An unredeemed code therefore
+  holds nothing usable, and expired cache rows are swept (a batch of up to
+  100 on every new state or code). This addition wasn't
   explicitly requested — it was made unilaterally as a security correction
   while implementing the callback route, and is called out here for
   visibility.
@@ -432,20 +490,20 @@ control — there is no separate email-verification step or endpoint.
 
 | Route | Auth | Notes |
 |---|---|---|
-| `POST auth/invite` | public (soft) | `{ email }`; creates a pending invite, sends link. `invited_by` = caller when signed in. 409 if a user or a valid pending invite already exists. Returns `{ email, expiresAt }` |
-| `POST auth/invite/revoke` | protected | `{ email }`; owner-only, revokes the caller's pending invite. 404 otherwise |
+| `POST auth/invite` | public (soft) | `{ email }`; creates a pending invite, sends link. `invited_by` = caller when signed in. 409 if a valid pending invite already exists; a registered address gets the normal answer and nothing is sent. Returns `{ email, expiresAt }` |
+| `POST auth/invite/revoke` | protected (strict) | `{ email }`; owner-only, revokes the caller's pending invite. 404 otherwise |
 | `POST auth/signup` | public | `{ token, name, username?, password }`; consumes the invite, creates the user (email verified), auto-issues tokens |
 | `POST auth/signin` | public | 403 if unverified |
-| `POST auth/password/forgot` | public | Silently no-ops on unknown email |
-| `POST auth/password/reset` | public | Revokes all sessions |
+| `POST auth/password/forgot` | public | Always 200 (unknown email, or the email couldn't be sent) |
+| `POST auth/password/reset` | public | Revokes all sessions (refresh tokens and, on strict routes, access tokens); retires other reset links |
 | `POST auth/password/change` | protected (strict) | Leaves sessions alone |
-| `GET oauth/:provider/start` | public | Returns `{ ok: true, data: { redirect: <provider-url> } }` (JSON, no 302); optional `?redirect=<url>` sets where the callback lands on success |
-| `GET oauth/:provider/callback` | public | Redirects to the `redirect` given at `start` (else `CLIENT_URL`) with `?code=...`; failures always redirect to `CLIENT_URL?error=...` |
-| `POST oauth/exchange` | public | One-time code → real tokens |
+| `GET oauth/:provider/start` | public | Returns `{ ok: true, data: { redirect: <provider-url> } }` (JSON, no 302) and sets the `aham_oauth_state` cookie (call it with credentials); optional `?redirect=<url>` sets where the callback lands on success — its origin must be in `OAUTH_REDIRECT_ORIGINS`, else 400 `OAUTH_REDIRECT_NOT_ALLOWED` |
+| `GET oauth/:provider/callback` | public | Needs the state cookie from `start`. Redirects to the `redirect` given at `start` (else `CLIENT_URL`) with `?code=...`; failures (including `?error=` from the provider and a missing `code`) always redirect to `CLIENT_URL?error=...` |
+| `POST oauth/exchange` | public | One-time code → real tokens (minted now) |
 | `GET user/me` | protected | Full profile minus `hash` |
-| `POST user/change/username` | protected | `{ username }`; set-once, 409 if already set |
+| `POST user/change/username` | protected (strict) | `{ username }`; set-once, 409 if already set |
 | `POST session/refresh` | public | Refresh token in **request body**, not a cookie — chosen so non-browser consumers (mobile apps, other backend services) can use it too; this was a default made without explicit confirmation and flagged as such at the time |
-| `POST session/revoke` | public | Refresh token in request body |
+| `POST session/revoke` | public | Refresh token in request body; ends that session (family), its access tokens refused on strict routes |
 | `GET health/live`, `health/ready`, `health/details` | public | From `@rniverse/shared`'s `plugin.health()`. Readiness fails only on required connections (Postgres); `notify` shows in `details` only |
 | `GET /.well-known/jwks.json` | public | Root path — see §4 exception |
 
@@ -474,14 +532,16 @@ Error registry (key → status):
 `INVITE_ALREADY_PENDING`(409), `OAUTH_STATE_MISMATCH`(401),
 `OAUTH_TOKEN_EXCHANGE_FAILED`(502), `OAUTH_PROFILE_FETCH_FAILED`(502),
 `OAUTH_EMAIL_UNVERIFIED`(403), `OAUTH_PROVIDER_UNKNOWN`(404),
-`EMAIL_SEND_FAILED`(502).
+`EMAIL_SEND_FAILED`(502), `OAUTH_REDIRECT_NOT_ALLOWED`(400),
+`OAUTH_PROVIDER_ERROR`(400).
 
 ## 11. CORS
 
 `CORS_ORIGINS` env var: comma-separated allowlist, or the literal `*` to
-allow any origin. `*` is the shipped default — an explicit, temporary
-escape hatch ("later we can change it") rather than a permanent policy
-decision.
+allow any origin (credentials are then not allowed). `*` is the default
+outside production only; in production `CORS_ORIGINS` is required (and
+`*` logs a warning at boot, since the OAuth state cookie needs
+credentialed calls).
 
 ## 12. Config
 
@@ -490,6 +550,14 @@ permitted to read `process.env`. Every value is exposed through a getter,
 not a plain property, matching the `ledger-server` reference project's
 rationale (avoids capturing a stale value before `.env` loads; lets tests
 override `process.env` after import).
+
+**Production** is `NODE_ENV=production` or `NODE_ENV=prod`. There, the
+dev defaults are off: `AUTH_SERVICE_URL`, `CLIENT_URL`,
+`NOTIFY_SERVICE_URL`, `CORS_ORIGINS` and `GOOGLE_CLIENT_ID` /
+`GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` are required.
+`validateConfig()` reads every setting once at the top of `init()` and
+fails boot with the full list of problems (including URLs that don't
+parse), instead of booting healthy and failing on the first request.
 
 **Durations:** token lifetimes that aren't a plain day-count are given as a
 compact string — `<integer><unit>`, unit one of `s m h d w y` (no months,
@@ -556,13 +624,13 @@ script must fire).
 - `pretest` = `bun run db:main generate && bun run db:test:setup`.
   `db:main generate` (re)creates `src/db/migrations` from `src/db/schema.ts`
   (no-op when already in sync); `setup-test-db.ts` then creates the
-  `auth_test` database if missing, drops its `public` / `drizzle` schemas,
+  `aham_test` database if missing, drops its `public` / `drizzle` schemas,
   and re-applies the migrations via drizzle's programmatic migrator — a
   clean deterministic reset each run. `src/db/migrations` is git-ignored, so
   this pipeline never assumes it survived a fresh checkout; `src/scripts` is
   committed.
 - `.env.test` (git-ignored, loaded on top of `.env` because the `test` script
-  sets `NODE_ENV=test`) redirects only `DATABASE_URL` to `auth_test` and sets
+  sets `NODE_ENV=test`) redirects only `DATABASE_URL` to `aham_test` and sets
   `LOG_LEVEL=silent`.
 - `tests/setup.ts` (preloaded via `bunfig.toml`) opens connections once,
   `TRUNCATE`s every table before each test, and spies `service$notify.send`
