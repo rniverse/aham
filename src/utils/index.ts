@@ -1,4 +1,5 @@
-export { mask, ok, sanitize } from '@rniverse/utils';
+export { ok } from '@rniverse/utils/result';
+export { mask, sanitize } from '@rniverse/utils/sanitize';
 
 export function ipOf(server: any, request: Request) {
 	return server?.requestIP(request)?.address;

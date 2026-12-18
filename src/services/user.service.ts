@@ -2,7 +2,7 @@ import { pg } from '@connections';
 import { oauth_accounts, users } from '@db/schema';
 import { AppError, enum$error } from '@enums/errors.enum';
 import { and, eq, isNull } from '@rniverse/connectors/drizzle';
-import { ulid } from '@rniverse/utils';
+import { ulid } from '@rniverse/utils/id';
 
 type FindQuery = { id: string } | { email: string } | { username: string };
 

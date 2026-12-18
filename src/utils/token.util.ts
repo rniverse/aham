@@ -1,6 +1,6 @@
 import { config } from '@config';
-import { jose } from '@rniverse/utils'; // the whole `jose` library, re-exported — no separate dependency needed
 import { randomToken, sha256hex } from '@rniverse/utils/crypto';
+import { jose } from '@rniverse/utils/jose'; // the whole `jose` library, re-exported — no separate dependency needed
 
 const privateKey = await jose.importPKCS8(config.jwt.key.private, 'RS256');
 const publicKey = await jose.importSPKI(config.jwt.key.public, 'RS256');

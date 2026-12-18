@@ -1,4 +1,6 @@
-import { boundedParseInt, duration, environment as env } from '@rniverse/utils';
+import { duration } from '@rniverse/utils/duration';
+import { environment as env } from '@rniverse/utils/env';
+import { boundedParseInt } from '@rniverse/utils/generic';
 
 const PRODUCTION = 'production';
 

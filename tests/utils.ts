@@ -9,7 +9,8 @@ import {
 	verification_tokens,
 } from '@db/schema';
 import { eq, sql } from '@rniverse/connectors/drizzle';
-import { jose } from '@rniverse/utils';
+import { postgres } from '@rniverse/connectors/postgres';
+import { jose } from '@rniverse/utils/jose';
 import { utils$token } from '@utils/token.util';
 
 export type App = Awaited<ReturnType<typeof init>>;
@@ -305,7 +306,7 @@ export async function insertUser(over: {
 	name?: string | null;
 	emailVerified?: boolean;
 }): Promise<{ id: string; email: string }> {
-	const { ulid } = await import('@rniverse/utils');
+	const { ulid } = await import('@rniverse/utils/id');
 	const id = ulid.generate();
 	const now = new Date();
 	await pg()
@@ -336,4 +337,51 @@ export async function expiredAccessToken(claims: {
 		.setIssuer(config.url.auth)
 		.setExpirationTime(past)
 		.sign(key);
+}
+
+/**
+ * Lock one refresh-token row from a separate connection, the way a slow
+ * concurrent request would. Writes to that row wait until `release()`.
+ * `waiters(n)` resolves once n other statements are blocked on the lock.
+ */
+export async function holdRefreshToken(rawToken: string) {
+	const hash = await utils$token.digest(rawToken);
+	const sql = postgres(config.database.url, { max: 1, onnotice: () => {} });
+	let release = () => {};
+	const released = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let locked = () => {};
+	const isLocked = new Promise<void>((resolve) => {
+		locked = resolve;
+	});
+	const done = sql.begin(async (tx) => {
+		await tx`SELECT 1 FROM refresh_tokens WHERE token_hash = ${hash} FOR UPDATE`;
+		locked();
+		await released;
+	});
+	await isLocked;
+
+	const watcher = postgres(config.database.url, { max: 1, onnotice: () => {} });
+	const waiters = async (count: number, timeoutMs = 5_000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			const [row] = await watcher`
+				SELECT count(*)::int AS n FROM pg_stat_activity
+				WHERE wait_event_type = 'Lock' AND datname = current_database()`;
+			if ((row?.n ?? 0) >= count) return;
+			await Bun.sleep(10);
+		}
+		throw new Error(`holdRefreshToken: ${count} waiters never showed up`);
+	};
+
+	return {
+		waiters,
+		release: async () => {
+			release();
+			await done;
+			await sql.end();
+			await watcher.end();
+		},
+	};
 }

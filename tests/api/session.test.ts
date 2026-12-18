@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'bun:test';
 import { enum$error } from '@enums/errors.enum';
-import { call, expireRefreshToken, getApp, signup } from '../utils';
+import {
+	call,
+	expireRefreshToken,
+	getApp,
+	holdRefreshToken,
+	signup,
+} from '../utils';
 
 describe('POST /api/session/refresh', () => {
 	it('rotates the token pair', async () => {
@@ -27,6 +33,25 @@ describe('POST /api/session/refresh', () => {
 		const results = await Promise.all([refresh(), refresh(), refresh()]);
 		const ok = results.filter((r) => r.status === 200);
 		expect(ok).toHaveLength(1);
+	});
+
+	it('two refreshes that both read the token before either writes: only one succeeds', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const refresh = () =>
+			call(app, 'POST', '/api/session/refresh', {
+				body: { refreshToken: s.refreshToken },
+			});
+
+		// Hold the row so both requests get past their reads and wait on the
+		// write, the interleaving a real race produces.
+		const hold = await holdRefreshToken(s.refreshToken);
+		const pending = Promise.all([refresh(), refresh()]);
+		await hold.waiters(2);
+		await hold.release();
+		const results = await pending;
+
+		expect(results.map((r) => r.status).sort()).toEqual([200, 401]);
 	});
 
 	it('revokes the whole family when a rotated token is replayed', async () => {

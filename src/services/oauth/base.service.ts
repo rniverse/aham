@@ -1,6 +1,6 @@
 import { config } from '@config';
 import { AppError, enum$error } from '@enums/errors.enum';
-import { log } from '@rniverse/utils';
+import { log } from '@rniverse/utils/logger';
 
 type ProviderConfig = {
 	url: {
