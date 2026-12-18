@@ -211,6 +211,25 @@ export const stateCookie = (res: Response): string =>
 		.map((c) => c.split(';')[0])
 		.find((c) => c.startsWith('aham_oauth_state=')) ?? '';
 
+/** The `name=value` pair of the exchange cookie a callback response set. */
+export const exchangeCookie = (res: Response): string =>
+	res.headers
+		.getSetCookie()
+		.map((c) => c.split(';')[0])
+		.find((c) => c.startsWith('aham_oauth_exchange=') && !c.endsWith('=')) ??
+	'';
+
+/**
+ * POST /api/oauth/exchange the way the client does: with the browser's
+ * cookies (`cookie`, the `aham_oauth_exchange` pair; omit to send none).
+ */
+export function exchange(app: App, code: string | null, cookie?: string) {
+	return call(app, 'POST', '/api/oauth/exchange', {
+		body: { code },
+		headers: cookie ? { cookie } : {},
+	});
+}
+
 /** GET /start; returns the provider URL, its state and the state cookie. */
 export async function oauthStart(app: App, provider = 'google', query = '') {
 	const res = await app.handle(
@@ -276,6 +295,8 @@ export async function oauthFlow(
 			status: cb.status,
 			state,
 			cookie: start.cookie,
+			/** The exchange cookie the callback set (send it to /exchange). */
+			exchangeCookie: exchangeCookie(cb),
 			setCookie: cb.headers.getSetCookie(),
 			location: cb.headers.get('location'),
 			code: loc.searchParams.get('code'),

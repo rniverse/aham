@@ -96,6 +96,57 @@ describe('POST /api/session/refresh', () => {
 		await expectWorking(app, first.body.data); // ...but no family kill
 	});
 
+	it('the same client presenting it again within the grace window keeps the session', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const tab = { 'user-agent': 'Browser/1.0 (tab A)' };
+		const first = await call(app, 'POST', '/api/session/refresh', {
+			body: { refreshToken: s.refreshToken },
+			headers: tab,
+		});
+		expect(first.status).toBe(200);
+		const again = await call(app, 'POST', '/api/session/refresh', {
+			body: { refreshToken: s.refreshToken },
+			headers: tab,
+		});
+		expect(again.status).toBe(401);
+		await expectWorking(app, first.body.data);
+	});
+
+	it('a thief who refreshed first is cut off when the real client presents the token within the grace window', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		// the stolen copy wins the race
+		const thief = await call(app, 'POST', '/api/session/refresh', {
+			body: { refreshToken: s.refreshToken },
+			headers: { 'user-agent': 'curl/8.0' },
+		});
+		expect(thief.status).toBe(200);
+		// the real client, seconds later, from its own browser
+		const legit = await call(app, 'POST', '/api/session/refresh', {
+			body: { refreshToken: s.refreshToken },
+			headers: { 'user-agent': 'Browser/1.0' },
+		});
+		expect(legit.status).toBe(401);
+
+		// family killed: the thief's pair neither refreshes nor passes strict
+		const next = await call(app, 'POST', '/api/session/refresh', {
+			body: { refreshToken: thief.body.data.refreshToken },
+			headers: { 'user-agent': 'curl/8.0' },
+		});
+		expect(next.status).toBe(401);
+		const strict = await call(app, 'POST', '/api/auth/invite/revoke', {
+			token: thief.body.data.accessToken,
+			body: { email: 'nobody@example.com' },
+		});
+		expect(strict.status).toBe(401);
+		const live = await pg()
+			.select()
+			.from(refresh_tokens)
+			.where(eq(refresh_tokens.user_id, s.id));
+		expect(live.filter((t) => t.revoked_at === null)).toHaveLength(0);
+	});
+
 	it('revokes the whole family when a rotated token is replayed', async () => {
 		const app = await getApp();
 		const s = await signup(app);

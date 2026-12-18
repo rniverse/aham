@@ -77,6 +77,30 @@ describe('validateConfig (boot-time check)', () => {
 			CORS_ORIGINS: undefined,
 		});
 		expect(() => validateConfig()).not.toThrow();
+		// CLIENT_URL's origin, not "*": the client's credentialed OAuth calls
+		// (start, exchange) work out of the box
+		expect(config.cors.origins).toEqual(['http://localhost:5173']);
+	});
+
+	it('the dev CORS default follows CLIENT_URL', () => {
+		withEnv({
+			NODE_ENV: 'development',
+			CLIENT_URL: 'http://app.localhost:8080/sign-in',
+			CORS_ORIGINS: undefined,
+		});
+		expect(config.cors.origins).toEqual(['http://app.localhost:8080']);
+	});
+
+	it('CORS_ORIGINS="*" fails boot in production (no credentials ⇒ no OAuth sign-in)', () => {
+		withEnv({ ...PRODUCTION_ENV, CORS_ORIGINS: '*' });
+		expect(() => validateConfig()).toThrow(/CORS_ORIGINS[\s\S]*"\*"/);
+		withEnv({ ...PRODUCTION_ENV, CORS_ORIGINS: 'https://app.example.com, *' });
+		expect(() => validateConfig()).toThrow(/CORS_ORIGINS/);
+	});
+
+	it('an explicit CORS_ORIGINS="*" outside production still boots', () => {
+		withEnv({ NODE_ENV: 'development', CORS_ORIGINS: '*' });
+		expect(() => validateConfig()).not.toThrow();
 		expect(config.cors.origins).toEqual(['*']);
 	});
 });

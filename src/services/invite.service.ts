@@ -19,9 +19,12 @@ import { service$user, uniqueViolation } from './user.service';
 const PENDING_INVITE_INDEX = 'invites_email_pending_unique';
 
 /**
- * Always answers the same way whether or not the address has an account, so
- * this public route can't be used to probe for accounts: an existing account
- * gets no invite (and no email), the caller still sees the usual response.
+ * Always answers the same way whatever the address's state, so this public
+ * route can't be used to probe for accounts: an existing account gets no
+ * invite (and no email), an address with a pending invite gets no second
+ * one (and no second email), and the caller sees the usual response either
+ * way. A 409 for a pending invite only, asked twice, told an unknown
+ * address (200 then 409) from a registered one (200 then 200).
  */
 async function create(input: { email: string; invitedBy: string | null }) {
 	const client = pg();
@@ -50,7 +53,8 @@ async function create(input: { email: string; invitedBy: string | null }) {
 	const rawToken = utils$token.random();
 	const tokenHash = await utils$token.digest(rawToken);
 	// The unique index, not a read first, decides between concurrent invites
-	// for one address: a read let all of them through.
+	// for one address: a read let all of them through. The losers (and a
+	// repeat request while an invite is pending) send nothing.
 	const [invite] = await client
 		.insert(invites)
 		.values({
@@ -64,11 +68,13 @@ async function create(input: { email: string; invitedBy: string | null }) {
 		})
 		.returning()
 		.catch((error: unknown) => {
-			if (uniqueViolation(error) === PENDING_INVITE_INDEX) {
-				throw new AppError(enum$error.key.INVITE_ALREADY_PENDING);
-			}
+			if (uniqueViolation(error) === PENDING_INVITE_INDEX) return [];
 			throw error;
 		});
+	if (!invite) {
+		log.info('invite.create: an invite is already pending, nothing sent');
+		return { email: input.email, expiresAt };
+	}
 
 	const link = new URL(config.url.client);
 	link.searchParams.set('token', rawToken);
@@ -80,8 +86,8 @@ async function create(input: { email: string; invitedBy: string | null }) {
 		});
 		log.info({ inviteId: invite.id }, 'invite.create: sent');
 	} catch (error) {
-		// Nobody has the token, so the row is dead weight that would block a
-		// retry with INVITE_ALREADY_PENDING: drop it. The caller gets the usual
+		// Nobody has the token, so the row is dead weight that would silently
+		// swallow every retry until it expires: drop it. The caller gets the usual
 		// answer — a 502 here, but not for a registered address, would tell
 		// which addresses have accounts whenever notify is down.
 		await client.delete(invites).where(eq(invites.id, invite.id));

@@ -52,16 +52,40 @@ describe('POST /api/auth/invite', () => {
 		expect(body.data.email).toBe('mixedcase@example.com');
 	});
 
-	it('rejects a second invite while one is still pending', async () => {
+	it('a second invite while one is pending answers 200 but creates and sends nothing', async () => {
 		const app = await getApp();
 		const email = uniqueEmail();
 		await call(app, 'POST', '/api/auth/invite', { body: { email } });
+		const sends = sendCalls();
 
 		const { status, body } = await call(app, 'POST', '/api/auth/invite', {
 			body: { email },
 		});
-		expect(status).toBe(409);
-		expect(body.error.code).toBe(enum$error.codes.INVITE_ALREADY_PENDING);
+		// a 409 here (but 200 for a registered address) told the two apart
+		expect(status).toBe(200);
+		expect(body.data.email).toBe(email);
+		expect(typeof body.data.expiresAt).toBe('string');
+		expect(sendCalls()).toBe(sends);
+		const rows = await pg()
+			.select()
+			.from(invites)
+			.where(eq(invites.email, email));
+		expect(rows).toHaveLength(1);
+	});
+
+	it('asking twice answers the same for an unknown and a registered address', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const twice = async (email: string) => {
+			const a = await call(app, 'POST', '/api/auth/invite', {
+				body: { email },
+			});
+			const b = await call(app, 'POST', '/api/auth/invite', {
+				body: { email },
+			});
+			return [a.status, b.status, Object.keys(b.body.data ?? {}).sort()];
+		};
+		expect(await twice(uniqueEmail('probe'))).toEqual(await twice(s.email));
 	});
 
 	it('answers a registered email like any other, without inviting it', async () => {
@@ -615,16 +639,15 @@ describe('invite: failures and races', () => {
 	it('concurrent invites for one address leave exactly one pending invite', async () => {
 		const app = await getApp();
 		const email = uniqueEmail('race');
+		const sends = sendCalls();
 		const results = await Promise.all(
 			[1, 2, 3, 4].map(() =>
 				call(app, 'POST', '/api/auth/invite', { body: { email } }),
 			),
 		);
-		expect(results.filter((r) => r.status === 200)).toHaveLength(1);
-		for (const r of results.filter((r) => r.status !== 200)) {
-			expect(r.status).toBe(409);
-			expect(r.body.error.code).toBe(enum$error.codes.INVITE_ALREADY_PENDING);
-		}
+		// every caller gets the usual answer; only one invite is made and sent
+		expect(results.map((r) => r.status)).toEqual([200, 200, 200, 200]);
+		expect(sendCalls() - sends).toBe(1);
 		const pending = await pg()
 			.select()
 			.from(invites)

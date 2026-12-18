@@ -10,6 +10,7 @@ import { log } from '@rniverse/utils/logger';
 import type { RequestMeta } from '@utils';
 import { utils$token } from '@utils/token.util';
 import { service$blocklist } from './blocklist.service';
+import { service$cache } from './cache.service';
 
 type SessionUser = { id: string };
 type Executor = Pick<ReturnType<typeof pg>, 'insert'>;
@@ -20,12 +21,26 @@ const FAMILY_BLOCK_TTL_SECONDS = 60 * 60 * 24;
 
 /**
  * How long a just-rotated refresh token may be presented again without
- * counting as reuse. Two tabs (or a retry after a dropped response)
- * refreshing with the same token race: the loser finds the token already
- * rotated. Killing the family then logs the winner out too. Within this
- * window the loser only gets a 401; after it, a replay is treated as theft.
+ * counting as reuse. Two tabs of one browser refreshing with the same token
+ * race: the loser finds the token already rotated, and killing the family
+ * then logs the winner out too. Within this window, and only when the
+ * caller looks like the one that won (same IP and User-Agent as the
+ * replacement token's row), the loser just gets a 401 and the family lives.
+ * Anyone else presenting it — a stolen copy that lost the race to the real
+ * client, or the real client that lost it to a thief — kills the family.
+ * This does not rescue a client whose own refresh response was dropped: it
+ * still gets a 401 and must sign in again; it only keeps that from logging
+ * out the other tabs.
  */
 const REUSE_GRACE_MS = 30_000;
+
+/**
+ * How long a logout-everywhere is remembered for sign-ins already under
+ * way: longer than an OAuth exchange code lives (60 s).
+ */
+const REVOKED_MARK_TTL_SECONDS = 60 * 5;
+
+const __revokedKey = (userId: string) => `session:revoked:user:${userId}`;
 
 /** Seconds an access token stays valid, plus a minute for clock skew. */
 function __accessTokenWindowSeconds() {
@@ -96,7 +111,7 @@ async function refresh(rawToken: string, meta: RequestMeta = {}) {
 	});
 
 	if (!rotated) {
-		await __rejectRefresh(tokenHash);
+		await __rejectRefresh(tokenHash, meta);
 		throw new AppError(enum$error.key.INVALID_TOKEN);
 	}
 
@@ -109,12 +124,13 @@ async function refresh(rawToken: string, meta: RequestMeta = {}) {
 
 /**
  * Why a refresh token couldn't be claimed. Unknown or expired: just invalid.
- * Rotated moments ago: a concurrent refresh lost the race — invalid, family
- * kept. Rotated out longer ago (or revoked outright): presenting it again
- * means a client retry gone wrong or a stolen copy racing the real one, so
- * kill the whole family rather than guess which.
+ * Rotated moments ago, by a request from the same IP and User-Agent as this
+ * one: a concurrent refresh lost the race — invalid, family kept. Anything
+ * else (rotated longer ago, rotated for another client, revoked outright):
+ * presenting it again means a client retry gone wrong or a stolen copy
+ * racing the real one, so kill the whole family rather than guess which.
  */
-async function __rejectRefresh(tokenHash: string) {
+async function __rejectRefresh(tokenHash: string, meta: RequestMeta) {
 	const client = pg();
 	const [row] = await client
 		.select()
@@ -125,7 +141,8 @@ async function __rejectRefresh(tokenHash: string) {
 
 	if (
 		row.replaced_by &&
-		Date.now() - row.revoked_at.getTime() < REUSE_GRACE_MS
+		Date.now() - row.revoked_at.getTime() < REUSE_GRACE_MS &&
+		(await __sameClientAsReplacement(row.replaced_by, meta))
 	) {
 		log.info(
 			{ familyId: row.family_id, userId: row.user_id },
@@ -140,6 +157,27 @@ async function __rejectRefresh(tokenHash: string) {
 	);
 	await revokeFamily(row.family_id);
 	await service$blocklist.family.add(row.family_id, FAMILY_BLOCK_TTL_SECONDS);
+}
+
+/**
+ * True when `meta` names the same IP and User-Agent the replacement token
+ * was issued to. Either one missing on both sides still counts as equal (a
+ * test harness, or a proxy that hides the IP for everyone).
+ */
+async function __sameClientAsReplacement(
+	replacementId: string,
+	meta: RequestMeta,
+) {
+	const [replacement] = await pg()
+		.select({ ip: refresh_tokens.ip, userAgent: refresh_tokens.user_agent })
+		.from(refresh_tokens)
+		.where(eq(refresh_tokens.id, replacementId))
+		.limit(1);
+	if (!replacement) return false;
+	return (
+		replacement.ip === (meta.ip ?? null) &&
+		replacement.userAgent === (meta.userAgent ?? null)
+	);
 }
 
 /**
@@ -198,6 +236,13 @@ async function revokeAllForUser(userId: string) {
 			),
 		);
 
+	// Sign-ins already under way (an OAuth code not yet exchanged) check this.
+	await service$cache.set(
+		__revokedKey(userId),
+		String(now.getTime()),
+		REVOKED_MARK_TTL_SECONDS,
+	);
+
 	const window = __accessTokenWindowSeconds();
 	const since = new Date(now.getTime() - window * 1000);
 	const families = await client
@@ -220,9 +265,20 @@ async function revokeAllForUser(userId: string) {
 	);
 }
 
+/**
+ * True when every session of the user was revoked (logout everywhere) at or
+ * after `since` (ms). Only remembered for a few minutes: meant for a
+ * sign-in that started before the revoke and finishes after it.
+ */
+async function revokedSince(userId: string, since: number) {
+	const mark = await service$cache.get(__revokedKey(userId));
+	return mark !== null && Number(mark) >= since;
+}
+
 export const service$session = {
 	issue,
 	refresh,
+	revokedSince,
 	revoke: {
 		token: revoke,
 		family: revokeFamily,

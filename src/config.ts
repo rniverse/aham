@@ -90,9 +90,17 @@ export const config = Object.freeze({
 	},
 
 	cors: {
-		/** Any origin (`*`) only as a dev default; production must name its list. */
+		/**
+		 * Origins allowed to call with credentials (the OAuth cookies need
+		 * them). Production must name its list, and `*` is refused there (see
+		 * `validateConfig`): with `*` CORS can't allow credentials, so every
+		 * sign-in would fail. Outside production the default is CLIENT_URL's
+		 * origin, so the documented client flow works out of the box.
+		 */
 		get origins() {
-			return __list('CORS_ORIGINS', __devDefault('CORS_ORIGINS', '*'));
+			if (__isProduction())
+				return __list('CORS_ORIGINS', env.required('CORS_ORIGINS'));
+			return __list('CORS_ORIGINS', new URL(config.url.client).origin);
 		},
 	},
 
@@ -196,19 +204,29 @@ export function validateConfig(): void {
 	url('CLIENT_URL', () => config.url.client);
 	url('NOTIFY_SERVICE_URL', () => config.services.notify.url);
 	check(() => config.oauth.redirectOrigins);
-	check(() => config.cors.origins);
 	check(() => config.google.client.id);
 	check(() => config.google.client.secret);
 	if (config.isProduction) {
 		url('GOOGLE_REDIRECT_URI', () => config.google.redirectURI);
 	}
 
+	check(() => {
+		const origins = config.cors.origins;
+		if (!origins.includes('*')) return;
+		// `*` means no credentials (see api/index.ts), and the OAuth cookies
+		// can't ride without them: /start's cookie is never stored, and every
+		// callback fails OAUTH_STATE_MISMATCH. Fail boot instead.
+		if (config.isProduction) {
+			throw new Error(
+				'CORS_ORIGINS must list the client origins in production, not "*" (OAuth sign-in needs credentialed requests)',
+			);
+		}
+		log.warn(
+			'config: CORS_ORIGINS is "*" — credentialed calls (OAuth /start and /exchange) will fail cross-origin',
+		);
+	});
+
 	if (problems.length > 0) {
 		throw new Error(`Invalid configuration:\n- ${problems.join('\n- ')}`);
-	}
-	if (config.isProduction && config.cors.origins.includes('*')) {
-		log.warn(
-			'config: CORS_ORIGINS is "*" in production — credentialed calls (the OAuth state cookie) will not work cross-origin',
-		);
 	}
 }

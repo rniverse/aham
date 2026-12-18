@@ -1,6 +1,7 @@
 import { pg } from '@connections';
 import { cache_entries } from '@db/schema';
 import { and, eq, gt, inArray, lte } from '@rniverse/connectors/drizzle';
+import { log } from '@rniverse/utils/logger';
 
 async function get(key: string) {
 	const client = pg();
@@ -50,7 +51,11 @@ async function sweep() {
 // expired rows, so the table's size tracks live entries, not total traffic.
 async function acquire(key: string, value: string, ttlSeconds: number) {
 	const client = pg();
-	await sweep();
+	// Housekeeping only: a failed sweep must not fail the write it rides on
+	// (every /start and callback would 500 on, say, a lock timeout).
+	await service$cache
+		.sweep()
+		.catch((err: unknown) => log.warn({ err }, 'cache.sweep: failed, skipped'));
 	const expires_at = new Date(Date.now() + ttlSeconds * 1000);
 	const [row] = await client
 		.insert(cache_entries)

@@ -221,7 +221,17 @@ const password = {
 // --- oauth --------------------------------------------------------------
 
 type OAuthState = { provider: string; redirect?: string; verifier?: string };
-type OAuthTicket = { userId: string } & RequestMeta;
+/**
+ * What an exchange code stands for. `binding` is the SHA-256 of the value
+ * the callback set as the `aham_oauth_exchange` cookie in the browser the
+ * code was issued to; `at` is when (ms), so a logout-everywhere in between
+ * still counts.
+ */
+type OAuthTicket = {
+	userId: string;
+	binding: string;
+	at: number;
+} & RequestMeta;
 type OAuthProfile = {
 	providerAccountId: string;
 	email: string;
@@ -396,25 +406,62 @@ const oauth = {
 		// Tokens never travel in the redirect URL itself (browser history, server
 		// logs, and Referer headers would all see them), and are never stored:
 		// the short-lived, single-use code stands for the sign-in, and the
-		// session is minted only when the code is exchanged.
-		const ticket: OAuthTicket = { userId: user.id, ...meta };
+		// session is minted only when the code is exchanged — and only by the
+		// browser holding the `binding` cookie the route sets with this
+		// response. Without that, a code from the attacker's own sign-in,
+		// handed to a victim as CLIENT_URL?code=…, signed the victim in as
+		// the attacker (login CSRF one hop after the state check).
+		const binding = utils$token.random(16);
+		const ticket: OAuthTicket = {
+			userId: user.id,
+			binding: await utils$token.digest(binding),
+			at: Date.now(),
+			...meta,
+		};
 		const code = await __stash(
 			'oauth:exchange:',
 			JSON.stringify(ticket),
 			OAUTH_EXCHANGE_TTL_SECONDS,
 		);
-		return { code, redirect: parsed.redirect };
+		return { code, binding, redirect: parsed.redirect };
 	},
 
-	exchange: async (code: string) => {
-		// `pop` deletes as it reads: a code works once.
-		const raw = await service$cache.pop(`oauth:exchange:${code}`);
+	/**
+	 * Trade a code for a session. `binding` is the exchange cookie the
+	 * browser sent; a code presented without the cookie of the browser it
+	 * was issued to is refused, and stays redeemable by that browser.
+	 */
+	exchange: async (code: string, binding: string | undefined) => {
+		const key = `oauth:exchange:${code}`;
+		const stored = await service$cache.get(key);
+		const expected = stored ? (JSON.parse(stored) as OAuthTicket) : null;
+		if (
+			!expected ||
+			typeof expected.binding !== 'string' ||
+			!binding ||
+			!utils$token.same(await utils$token.digest(binding), expected.binding)
+		) {
+			if (expected) log.warn('auth.oauth.exchange: code not bound to browser');
+			throw new AppError(enum$error.key.INVALID_TOKEN);
+		}
+		// `pop` deletes as it reads: a code works once, even if two requests
+		// from the right browser race past the check above.
+		const raw = await service$cache.pop(key);
 		if (!raw) throw new AppError(enum$error.key.INVALID_TOKEN);
 		const ticket = JSON.parse(raw) as OAuthTicket;
 
 		const user = await service$user.find({ id: ticket.userId });
 		if (!user?.email_verified_at)
 			throw new AppError(enum$error.key.INVALID_TOKEN);
+		// A logout-everywhere (password reset) after the callback ends this
+		// pending sign-in too, as it ends every session that existed then.
+		if (await service$session.revokedSince(user.id, ticket.at)) {
+			log.warn(
+				{ userId: user.id },
+				'auth.oauth.exchange: sessions revoked since the callback',
+			);
+			throw new AppError(enum$error.key.INVALID_TOKEN);
+		}
 
 		const { tokens } = await service$session.issue(user, {
 			ip: ticket.ip,

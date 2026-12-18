@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { config } from '@config';
 import { pg } from '@connections';
@@ -11,8 +11,10 @@ import {
 } from '@db/schema';
 import { enum$error } from '@enums/errors.enum';
 import { eq, like, lte } from '@rniverse/connectors/drizzle';
+import { service$cache } from '@services/cache.service';
 import {
 	call,
+	exchange,
 	getApp,
 	insertUser,
 	jwtSub,
@@ -20,6 +22,7 @@ import {
 	oauthCallback,
 	oauthFlow,
 	oauthStart,
+	requestPasswordReset,
 	signup,
 	stateFromUrl,
 	uniqueEmail,
@@ -77,16 +80,14 @@ describe('oauth callback — new user', () => {
 	it('provisions a verified user and issues tokens via the one-time code', async () => {
 		const app = await getApp();
 		const email = uniqueEmail('gg');
-		const { status, code } = await oauthFlow(app, {
+		const flow = await oauthFlow(app, {
 			email,
 			name: 'Google Person',
 		});
-		expect(status).toBe(302);
-		expect(code).toBeTruthy();
+		expect(flow.status).toBe(302);
+		expect(flow.code).toBeTruthy();
 
-		const ex = await call(app, 'POST', '/api/oauth/exchange', {
-			body: { code },
-		});
+		const ex = await exchange(app, flow.code, flow.exchangeCookie);
 		expect(ex.status).toBe(200);
 		expect(typeof ex.body.data.accessToken).toBe('string');
 		expect(typeof ex.body.data.refreshToken).toBe('string');
@@ -291,14 +292,10 @@ describe('POST /api/oauth/exchange', () => {
 
 	it('the one-time code cannot be exchanged twice', async () => {
 		const app = await getApp();
-		const { code } = await oauthFlow(app, { email: uniqueEmail('gg') });
-		const first = await call(app, 'POST', '/api/oauth/exchange', {
-			body: { code },
-		});
+		const flow = await oauthFlow(app, { email: uniqueEmail('gg') });
+		const first = await exchange(app, flow.code, flow.exchangeCookie);
 		expect(first.status).toBe(200);
-		const second = await call(app, 'POST', '/api/oauth/exchange', {
-			body: { code },
-		});
+		const second = await exchange(app, flow.code, flow.exchangeCookie);
 		expect(second.status).toBe(401);
 	});
 
@@ -313,10 +310,11 @@ describe('POST /api/oauth/exchange', () => {
 
 // --- review/hardening regressions ----------------------------------------
 
-const exchangeFor = async (code: string | null) => {
-	const app = await getApp();
-	return call(app, 'POST', '/api/oauth/exchange', { body: { code } });
-};
+/** Exchange a flow's code from the browser that ran it (with its cookie). */
+const exchangeFor = async (flow: {
+	code: string | null;
+	exchangeCookie: string;
+}) => exchange(await getApp(), flow.code, flow.exchangeCookie);
 
 describe('oauth callback — the provider account id decides who signs in', () => {
 	it('a linked account whose provider email now names someone else signs in as its own user, never the other one', async () => {
@@ -326,7 +324,7 @@ describe('oauth callback — the provider account id decides who signs in', () =
 			sub: 'S-attacker',
 			email: uniqueEmail('att'),
 		});
-		const attacker = await exchangeFor(first.code);
+		const attacker = await exchangeFor(first);
 		const attackerId = jwtSub(attacker.body.data.accessToken);
 
 		// then makes the provider report the victim's address, unverified
@@ -336,7 +334,7 @@ describe('oauth callback — the provider account id decides who signs in', () =
 			email: victim.email,
 			email_verified: false,
 		});
-		const ex = await exchangeFor(r.code);
+		const ex = await exchangeFor(r);
 		expect(ex.status).toBe(200);
 		const sub = jwtSub(ex.body.data.accessToken);
 		expect(sub).toBe(attackerId);
@@ -356,12 +354,10 @@ describe('oauth callback — the provider account id decides who signs in', () =
 			sub: 'S-att2',
 			email: uniqueEmail('att'),
 		});
-		const attackerId = jwtSub(
-			(await exchangeFor(first.code)).body.data.accessToken,
-		);
+		const attackerId = jwtSub((await exchangeFor(first)).body.data.accessToken);
 		const victim = await signup(app);
 		const r = await oauthFlow(app, { sub: 'S-att2', email: victim.email });
-		const sub = jwtSub((await exchangeFor(r.code)).body.data.accessToken);
+		const sub = jwtSub((await exchangeFor(r)).body.data.accessToken);
 		expect(sub).toBe(attackerId);
 	});
 
@@ -369,14 +365,12 @@ describe('oauth callback — the provider account id decides who signs in', () =
 		const app = await getApp();
 		const firstEmail = uniqueEmail('first');
 		const first = await oauthFlow(app, { sub: 'S-move', email: firstEmail });
-		const ownerId = jwtSub(
-			(await exchangeFor(first.code)).body.data.accessToken,
-		);
+		const ownerId = jwtSub((await exchangeFor(first)).body.data.accessToken);
 
 		const secondEmail = uniqueEmail('second');
 		const second = await oauthFlow(app, { sub: 'S-move', email: secondEmail });
 		expect(second.error).toBeNull();
-		const ex = await exchangeFor(second.code);
+		const ex = await exchangeFor(second);
 		expect(ex.status).toBe(200);
 		expect(jwtSub(ex.body.data.accessToken)).toBe(ownerId);
 
@@ -406,7 +400,7 @@ describe('oauth callback — the provider account id decides who signs in', () =
 			email: existing.email.toUpperCase(),
 		});
 		expect(r.error).toBeNull();
-		const ex = await exchangeFor(r.code);
+		const ex = await exchangeFor(r);
 		expect(jwtSub(ex.body.data.accessToken)).toBe(existing.id);
 
 		const all = await pg().select().from(users);
@@ -425,7 +419,7 @@ describe('oauth callback — the provider account id decides who signs in', () =
 			email: `${local.toUpperCase()}@EXAMPLE.COM`,
 		});
 		expect(r.error).toBeNull();
-		const ex = await exchangeFor(r.code);
+		const ex = await exchangeFor(r);
 		expect(jwtSub(ex.body.data.accessToken)).toBe(existing.id);
 	});
 
@@ -467,7 +461,7 @@ describe('oauth callback — the provider account id decides who signs in', () =
 			name: 'Anne-Marie O’Brien',
 		});
 		const goodMe = await call(app, 'GET', '/api/user/me', {
-			token: (await exchangeFor(good.code)).body.data.accessToken,
+			token: (await exchangeFor(good)).body.data.accessToken,
 		});
 		expect(goodMe.body.data.name).toBe('Anne-Marie O’Brien');
 
@@ -477,7 +471,7 @@ describe('oauth callback — the provider account id decides who signs in', () =
 			name: '<script>alert(1)</script>',
 		});
 		const badMe = await call(app, 'GET', '/api/user/me', {
-			token: (await exchangeFor(bad.code)).body.data.accessToken,
+			token: (await exchangeFor(bad)).body.data.accessToken,
 		});
 		expect(badMe.body.data.name).toBeNull();
 	});
@@ -524,6 +518,9 @@ describe('oauth state — bound to the browser (login CSRF)', () => {
 		const cleared = r.setCookie.find((c) => c.startsWith('aham_oauth_state='));
 		expect(cleared).toBeDefined();
 		expect(cleared).toMatch(/Max-Age=0|Expires=Thu, 01 Jan 1970/i);
+		// the path it was set with, or the browser keeps the old cookie
+		expect(cleared).toMatch(/Path=\/api\/oauth(;|$)/);
+		expect(cleared).not.toMatch(/Path=\/(;|$)/);
 	});
 });
 
@@ -607,9 +604,7 @@ describe('oauth exchange code — no stored tokens', () => {
 			.from(refresh_tokens)
 			.where(eq(refresh_tokens.user_id, stored.userId));
 		expect(before).toHaveLength(0);
-		const ex = await call(app, 'POST', '/api/oauth/exchange', {
-			body: { code: r.code },
-		});
+		const ex = await exchange(app, r.code, r.exchangeCookie);
 		expect(ex.status).toBe(200);
 		const after = await pg()
 			.select()
@@ -625,9 +620,7 @@ describe('oauth exchange code — no stored tokens', () => {
 			.update(cache_entries)
 			.set({ expires_at: new Date(Date.now() - 1_000) })
 			.where(like(cache_entries.key, 'oauth:exchange:%'));
-		const ex = await call(app, 'POST', '/api/oauth/exchange', {
-			body: { code: r.code },
-		});
+		const ex = await exchange(app, r.code, r.exchangeCookie);
 		expect(ex.status).toBe(401);
 	});
 
@@ -647,5 +640,121 @@ describe('oauth exchange code — no stored tokens', () => {
 			.from(cache_entries)
 			.where(lte(cache_entries.expires_at, new Date()));
 		expect(left).toHaveLength(0);
+	});
+});
+
+describe('oauth exchange code — bound to the browser (login CSRF)', () => {
+	it('the callback sets an HttpOnly, SameSite=Lax exchange cookie scoped to /api/oauth/exchange', async () => {
+		const app = await getApp();
+		const r = await oauthFlow(app, { email: uniqueEmail('xck') });
+		expect(r.exchangeCookie).toMatch(/^aham_oauth_exchange=.+/);
+		const header =
+			r.setCookie.find((c) => c.startsWith(`${r.exchangeCookie};`)) ?? '';
+		expect(header).toMatch(/HttpOnly/i);
+		expect(header).toMatch(/SameSite=Lax/i);
+		expect(header).toMatch(/Path=\/api\/oauth\/exchange(;|$)/);
+		expect(header).toMatch(/Max-Age=60(;|$)/);
+		// AUTH_SERVICE_URL is http in tests
+		expect(header).not.toMatch(/Secure/i);
+	});
+
+	it("a code from the attacker's own sign-in can't be redeemed in the victim's browser (no cookie)", async () => {
+		const app = await getApp();
+		const attacker = await oauthFlow(app, {
+			sub: 'S-csrf-att',
+			email: uniqueEmail('att'),
+		});
+		// the victim's browser lands on CLIENT_URL?code=<attacker code>
+		const victim = await exchange(app, attacker.code);
+		expect(victim.status).toBe(401);
+		expect(victim.body.data).toBeUndefined();
+		// …and the refusal doesn't burn the code for the browser it belongs to
+		const own = await exchange(app, attacker.code, attacker.exchangeCookie);
+		expect(own.status).toBe(200);
+	});
+
+	it("a code is refused with another browser's exchange cookie", async () => {
+		const app = await getApp();
+		const attacker = await oauthFlow(app, { email: uniqueEmail('att') });
+		const victim = await oauthFlow(app, { email: uniqueEmail('vic') });
+		const r = await exchange(app, attacker.code, victim.exchangeCookie);
+		expect(r.status).toBe(401);
+		// the victim's own code still works with the victim's cookie
+		expect((await exchangeFor(victim)).status).toBe(200);
+	});
+
+	it('/exchange clears the exchange cookie with the path it was set with', async () => {
+		const app = await getApp();
+		const r = await oauthFlow(app, { email: uniqueEmail('xclr') });
+		const ex = await exchangeFor(r);
+		expect(ex.status).toBe(200);
+		const cleared = ex.res.headers
+			.getSetCookie()
+			.find((c) => c.startsWith('aham_oauth_exchange='));
+		expect(cleared).toMatch(/^aham_oauth_exchange=;/);
+		expect(cleared).toMatch(/Max-Age=0/);
+		expect(cleared).toMatch(/Path=\/api\/oauth\/exchange(;|$)/);
+	});
+
+	it('both cookies are Secure when AUTH_SERVICE_URL is https', async () => {
+		const app = await getApp();
+		const previous = process.env.AUTH_SERVICE_URL;
+		process.env.AUTH_SERVICE_URL = 'https://auth.example.com';
+		const spy = mockGoogleOAuth({ email: uniqueEmail('sec') });
+		try {
+			const start = await oauthStart(app);
+			expect(start.res.headers.getSetCookie()[0]).toMatch(/;\s*Secure/i);
+			const cb = await oauthCallback(app, `code=x&state=${start.state}`, {
+				cookie: start.cookie,
+			});
+			const set = cb.headers.getSetCookie();
+			expect(set.length).toBe(2);
+			for (const c of set) expect(c).toMatch(/;\s*Secure/i);
+		} finally {
+			spy.mockRestore();
+			if (previous === undefined) delete process.env.AUTH_SERVICE_URL;
+			else process.env.AUTH_SERVICE_URL = previous;
+		}
+	});
+
+	it('a password reset between the callback and the exchange ends that sign-in too', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const flow = await oauthFlow(app, { sub: 'S-reset', email: s.email });
+		expect(flow.code).toBeTruthy();
+		const { resetToken } = await requestPasswordReset(app, s.email);
+		const reset = await call(app, 'POST', '/api/auth/password/reset', {
+			body: { token: resetToken, password: 'newpassword123' },
+		});
+		expect(reset.status).toBe(200);
+
+		const ex = await exchangeFor(flow);
+		expect(ex.status).toBe(401);
+		const sessions = await pg()
+			.select()
+			.from(refresh_tokens)
+			.where(eq(refresh_tokens.user_id, s.id));
+		expect(sessions.every((t) => t.revoked_at !== null)).toBe(true);
+
+		// a sign-in started after the reset is unaffected
+		const after = await oauthFlow(app, { sub: 'S-reset', email: s.email });
+		expect((await exchangeFor(after)).status).toBe(200);
+	});
+});
+
+describe('cache sweep failure', () => {
+	it('a failing sweep does not fail /start (housekeeping only)', async () => {
+		const app = await getApp();
+		const spy = spyOn(service$cache, 'sweep').mockRejectedValue(
+			new Error('lock timeout'),
+		);
+		try {
+			const start = await oauthStart(app);
+			expect(start.res.status).toBe(200);
+			expect(start.state.length).toBeGreaterThan(0);
+			expect(spy).toHaveBeenCalled();
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });
