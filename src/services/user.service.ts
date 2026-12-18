@@ -22,6 +22,32 @@ async function find(query: FindQuery) {
 	return user ?? null;
 }
 
+/** Postgres unique_violation. */
+const UNIQUE_VIOLATION = '23505';
+
+/** Which unique constraint a failed insert/update hit, if that's what failed. */
+export function uniqueViolation(error: unknown): string | undefined {
+	const cause = (error as { cause?: unknown })?.cause ?? error;
+	const pgError = cause as { code?: string; constraint_name?: string };
+	return pgError?.code === UNIQUE_VIOLATION
+		? pgError.constraint_name
+		: undefined;
+}
+
+/** Turn a unique violation on users.email / users.username into its 409. */
+function __conflict(error: unknown): never {
+	const constraint = uniqueViolation(error);
+	if (constraint === 'users_email_unique') {
+		throw new AppError(enum$error.key.EMAIL_ALREADY_EXISTS);
+	}
+	if (constraint === 'users_username_unique') {
+		throw new AppError(enum$error.key.USERNAME_ALREADY_EXISTS);
+	}
+	throw error;
+}
+
+type Executor = Pick<ReturnType<typeof pg>, 'insert'>;
+
 type CreateInput = {
 	email: string;
 	name?: string | null;
@@ -30,8 +56,7 @@ type CreateInput = {
 	emailVerifiedAt?: Date | null;
 };
 
-async function create(input: CreateInput) {
-	const client = pg();
+async function create(input: CreateInput, client: Executor = pg()) {
 	const now = new Date();
 	const [user] = await client
 		.insert(users)
@@ -45,7 +70,8 @@ async function create(input: CreateInput) {
 			created_at: now,
 			updated_at: now,
 		})
-		.returning();
+		.returning()
+		.catch(__conflict);
 	return user;
 }
 
@@ -71,16 +97,16 @@ async function changePassword(id: string, hash: string) {
 }
 
 // Username is set at most once: only writes when the current value is null.
+// A taken name is caught by the unique constraint, not a read first: two
+// users racing for one name would both pass a read.
 async function changeUsername(id: string, username: string) {
-	const taken = await find({ username });
-	if (taken) throw new AppError(enum$error.key.USERNAME_ALREADY_EXISTS);
-
 	const client = pg();
 	const [user] = await client
 		.update(users)
 		.set({ username, updated_at: new Date() })
 		.where(and(eq(users.id, id), isNull(users.username)))
-		.returning();
+		.returning()
+		.catch(__conflict);
 
 	if (!user) {
 		const existing = await find({ id });

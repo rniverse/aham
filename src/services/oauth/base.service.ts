@@ -1,3 +1,4 @@
+import { config } from '@config';
 import { AppError, enum$error } from '@enums/errors.enum';
 import { log } from '@rniverse/utils';
 
@@ -37,6 +38,7 @@ function createProvider(providerConfig: ProviderConfig) {
 
 	const exchange = async (code: string) => {
 		const response = await fetch(providerConfig.url.token, {
+			signal: AbortSignal.timeout(config.oauth.timeoutMs),
 			method: 'POST',
 			headers: {
 				'content-type': 'application/x-www-form-urlencoded',
@@ -57,11 +59,17 @@ function createProvider(providerConfig: ProviderConfig) {
 			);
 			throw new AppError(enum$error.key.OAUTH_TOKEN_EXCHANGE_FAILED);
 		}
-		return response.json();
+		const token = (await response.json()) as { access_token?: unknown };
+		if (typeof token.access_token !== 'string') {
+			log.error('oauth.exchange: no access_token in the response');
+			throw new AppError(enum$error.key.OAUTH_TOKEN_EXCHANGE_FAILED);
+		}
+		return { access_token: token.access_token };
 	};
 
 	const profile = async (accessToken: string) => {
 		const response = await fetch(providerConfig.url.userinfo, {
+			signal: AbortSignal.timeout(config.oauth.timeoutMs),
 			headers: { authorization: `Bearer ${accessToken}` },
 		});
 		if (!response.ok) {

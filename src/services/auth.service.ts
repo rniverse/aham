@@ -18,6 +18,36 @@ import { service$user } from './user.service';
 const OAUTH_STATE_TTL_SECONDS = 60 * 10;
 const OAUTH_EXCHANGE_TTL_SECONDS = 60;
 
+// A random 16-byte key colliding even once is already near impossible; more
+// than this many in a row means the cache is broken, not unlucky.
+const STASH_ATTEMPTS = 3;
+
+/**
+ * The sign-in `redirect`, if its origin is allowed. The callback sends the
+ * browser there with the one-time exchange code, so an open redirect would
+ * hand that code (and the account) to any site that started the flow.
+ */
+function __allowedRedirect(redirect: string | undefined): string | undefined {
+	if (redirect === undefined) return undefined;
+	const url = URL.canParse(redirect) ? new URL(redirect) : undefined;
+	if (!url || !config.oauth.redirectOrigins.includes(url.origin)) {
+		log.warn({ redirect }, 'auth.oauth.start: redirect not allowed');
+		throw new AppError(enum$error.key.OAUTH_REDIRECT_NOT_ALLOWED);
+	}
+	return url.toString();
+}
+
+/** Store `value` under a fresh random key `${prefix}${key}`; returns the key. */
+async function __stash(prefix: string, value: string, ttlSeconds: number) {
+	for (let attempt = 0; attempt < STASH_ATTEMPTS; attempt++) {
+		const key = utils$token.random(16);
+		if (await service$cache.acquire(`${prefix}${key}`, value, ttlSeconds)) {
+			return key;
+		}
+	}
+	throw new AppError(enum$error.key.INTERNAL_ERROR);
+}
+
 function getProvider(provider: string) {
 	const providerService = service$oauth[provider as keyof typeof service$oauth];
 	if (!providerService)
@@ -50,13 +80,23 @@ async function consumeVerificationToken(
 
 // --- signin -------------------------------------------------------------
 
+let __dummy: Promise<string> | undefined;
+/** A real hash of a throwaway value, made once, for the unknown-email path. */
+const __dummyHash = () => {
+	__dummy ??= utils$password.hash(utils$token.random());
+	return __dummy;
+};
+
 async function signin(
 	input: { email: string; password: string },
 	meta: RequestMeta = {},
 ) {
 	const user = await service$user.find({ email: input.email });
 	if (!user?.hash) {
-		log.warn({ email: input.email }, 'auth.signin: unknown email');
+		// Hash anyway so an unknown email takes as long as a wrong password and
+		// response time doesn't reveal which addresses have accounts.
+		await utils$password.verify(input.password, await __dummyHash());
+		log.warn('auth.signin: unknown email');
 		throw new AppError(enum$error.key.INVALID_CREDENTIALS);
 	}
 
@@ -141,16 +181,12 @@ const password = {
 const oauth = {
 	start: async (provider: string, redirect?: string) => {
 		const providerService = getProvider(provider);
-		let state: string;
-		let saved = false;
-		do {
-			state = utils$token.random(16);
-			saved = await service$cache.acquire(
-				`oauth:state:${state}`,
-				JSON.stringify({ provider, redirect }),
-				OAUTH_STATE_TTL_SECONDS,
-			);
-		} while (!saved);
+		const allowed = __allowedRedirect(redirect);
+		const state = await __stash(
+			'oauth:state:',
+			JSON.stringify({ provider, redirect: allowed }),
+			OAUTH_STATE_TTL_SECONDS,
+		);
 		const url = providerService.start(state);
 		return { url };
 	},
@@ -197,11 +233,20 @@ const oauth = {
 				);
 			}
 		} else {
+			// Never create an account for an address the provider hasn't
+			// verified: the row would block the real owner's invite for good.
+			if (!profile.emailVerified) {
+				log.warn(
+					{ provider },
+					'auth.oauth.callback: unverified email, no account',
+				);
+				throw new AppError(enum$error.key.OAUTH_EMAIL_UNVERIFIED);
+			}
 			user = await service$user.create({
 				email: profile.email,
 				name: profile.name ?? null,
 				hash: null,
-				emailVerifiedAt: profile.emailVerified ? new Date() : null,
+				emailVerifiedAt: new Date(),
 			});
 			await service$user.oauth.link(user.id, account);
 			// the account exists now — any outstanding invite link is dead
@@ -219,16 +264,11 @@ const oauth = {
 		// logs, and Referer headers would all see them). Instead: stash them
 		// behind a short-lived, single-use code, and hand the frontend only that.
 		const { tokens } = await service$session.issue(user, meta);
-		let ticket: string;
-		let saved = false;
-		do {
-			ticket = utils$token.random(16);
-			saved = await service$cache.acquire(
-				`oauth:exchange:${ticket}`,
-				JSON.stringify(tokens),
-				OAUTH_EXCHANGE_TTL_SECONDS,
-			);
-		} while (!saved);
+		const ticket = await __stash(
+			'oauth:exchange:',
+			JSON.stringify(tokens),
+			OAUTH_EXCHANGE_TTL_SECONDS,
+		);
 		return { code: ticket, redirect: parsed.redirect };
 	},
 

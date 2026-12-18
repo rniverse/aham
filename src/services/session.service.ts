@@ -2,7 +2,7 @@ import { config } from '@config';
 import { pg } from '@connections';
 import { refresh_tokens } from '@db/schema';
 import { AppError, enum$error } from '@enums/errors.enum';
-import { and, eq, isNull } from '@rniverse/connectors/drizzle';
+import { and, eq, gt, isNull } from '@rniverse/connectors/drizzle';
 import { date, log, ulid } from '@rniverse/utils';
 import type { RequestMeta } from '@utils';
 import { utils$token } from '@utils/token.util';
@@ -45,42 +45,62 @@ async function issue(
 async function refresh(rawToken: string, meta: RequestMeta = {}) {
 	const client = pg();
 	const tokenHash = await utils$token.digest(rawToken);
+	const now = new Date();
+
+	// Claim the token in one statement: of two concurrent refreshes with the
+	// same token only one gets the row back. Reading first and revoking later
+	// let both succeed and fork the family into two live tokens.
+	const [claimed] = await client
+		.update(refresh_tokens)
+		.set({ revoked_at: now })
+		.where(
+			and(
+				eq(refresh_tokens.token_hash, tokenHash),
+				isNull(refresh_tokens.revoked_at),
+				gt(refresh_tokens.expires_at, now),
+			),
+		)
+		.returning();
+
+	if (!claimed) {
+		await __rejectRefresh(tokenHash);
+		throw new AppError(enum$error.key.INVALID_TOKEN);
+	}
+
+	const issued = await issue({ id: claimed.user_id }, meta, claimed.family_id);
+	await client
+		.update(refresh_tokens)
+		.set({ replaced_by: issued.id })
+		.where(eq(refresh_tokens.id, claimed.id));
+
+	log.info(
+		{ userId: claimed.user_id, familyId: claimed.family_id },
+		'session.refresh: rotated',
+	);
+	return issued.tokens;
+}
+
+/**
+ * Why a refresh token couldn't be claimed. Unknown or expired: just invalid.
+ * Already rotated out: presenting it again means a client retry gone wrong
+ * or a stolen copy racing the real one, so kill the whole family rather
+ * than guess which.
+ */
+async function __rejectRefresh(tokenHash: string) {
+	const client = pg();
 	const [row] = await client
 		.select()
 		.from(refresh_tokens)
 		.where(eq(refresh_tokens.token_hash, tokenHash))
 		.limit(1);
+	if (!row?.revoked_at) return;
 
-	if (!row) throw new AppError(enum$error.key.INVALID_TOKEN);
-	if (row.expires_at < new Date())
-		throw new AppError(enum$error.key.INVALID_TOKEN);
-
-	if (row.revoked_at) {
-		// This exact token was already rotated out once before. Presenting it
-		// again means either a client retry gone wrong, or a stolen copy racing
-		// the legitimate one — either way, kill the whole family rather than
-		// guess which case this is.
-		log.warn(
-			{ familyId: row.family_id, userId: row.user_id },
-			'session.refresh: reused revoked token — family blocked',
-		);
-		await revokeFamily(row.family_id);
-		await service$blocklist.family.add(row.family_id, FAMILY_BLOCK_TTL_SECONDS);
-		throw new AppError(enum$error.key.INVALID_TOKEN);
-	}
-
-	const issued = await issue({ id: row.user_id }, meta, row.family_id);
-
-	await client
-		.update(refresh_tokens)
-		.set({ revoked_at: new Date(), replaced_by: issued.id })
-		.where(eq(refresh_tokens.id, row.id));
-
-	log.info(
-		{ userId: row.user_id, familyId: row.family_id },
-		'session.refresh: rotated',
+	log.warn(
+		{ familyId: row.family_id, userId: row.user_id },
+		'session.refresh: reused revoked token — family blocked',
 	);
-	return issued.tokens;
+	await revokeFamily(row.family_id);
+	await service$blocklist.family.add(row.family_id, FAMILY_BLOCK_TTL_SECONDS);
 }
 
 async function revoke(rawToken: string) {

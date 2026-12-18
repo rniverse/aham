@@ -4,7 +4,9 @@ import { schema$auth } from '@schema/api/auth.schema';
 import { service$auth, service$invite } from '@services';
 import { ok, sanitize } from '@utils';
 
+// `guard.base` here only types `user`; the parent mounts it too (deduped by name).
 export const authAPI = new Elysia({ prefix: '/auth' })
+	.use(guard.base)
 	.post(
 		'/invite/revoke',
 		async ({ body, user }) => {

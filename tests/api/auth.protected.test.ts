@@ -60,7 +60,7 @@ describe('POST /api/auth/invite/revoke', () => {
 		expect(body.error.code).toBe(enum$error.codes.NOT_FOUND);
 	});
 
-	it('422 without a token', async () => {
+	it('401 without a token', async () => {
 		const app = await getApp();
 		const { status, body } = await call(
 			app,
@@ -68,8 +68,8 @@ describe('POST /api/auth/invite/revoke', () => {
 			'/api/auth/invite/revoke',
 			{ body: { email: uniqueEmail() } },
 		);
-		expect(status).toBe(422);
-		expect(body.error.code).toBe(enum$error.codes.VALIDATION_FAILED);
+		expect(status).toBe(401);
+		expect(body.error.code).toBe(enum$error.codes.UNAUTHORIZED);
 	});
 
 	it('INVALID_TOKEN (not UNAUTHORIZED) for a garbage bearer token', async () => {
@@ -171,12 +171,12 @@ describe('POST /api/auth/password/change', () => {
 		expect(body.error.code).toBe(enum$error.codes.INVALID_CREDENTIALS);
 	});
 
-	it('422 without a token', async () => {
+	it('401 without a token', async () => {
 		const app = await getApp();
 		const { status } = await call(app, 'POST', '/api/auth/password/change', {
 			body: { current: 'x', next: 'next-password-1' },
 		});
-		expect(status).toBe(422);
+		expect(status).toBe(401);
 	});
 
 	it('401 when the session family has been blocklisted (strict guard)', async () => {

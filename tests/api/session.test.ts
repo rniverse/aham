@@ -17,6 +17,18 @@ describe('POST /api/session/refresh', () => {
 		expect(body.data.id).toBeUndefined();
 	});
 
+	it('two concurrent refreshes with one token: only one succeeds', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const refresh = () =>
+			call(app, 'POST', '/api/session/refresh', {
+				body: { refreshToken: s.refreshToken },
+			});
+		const results = await Promise.all([refresh(), refresh(), refresh()]);
+		const ok = results.filter((r) => r.status === 200);
+		expect(ok).toHaveLength(1);
+	});
+
 	it('revokes the whole family when a rotated token is replayed', async () => {
 		const app = await getApp();
 		const s = await signup(app);

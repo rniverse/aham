@@ -76,48 +76,54 @@ async function accept(
 ) {
 	const client = pg();
 	const tokenHash = await utils$token.digest(input.token);
-	const [invite] = await client
-		.select()
-		.from(invites)
-		.where(
-			and(
-				eq(invites.token_hash, tokenHash),
-				eq(invites.status, 'pending'),
-				gt(invites.expires_at, new Date()),
-			),
-		)
-		.limit(1);
-
-	if (!invite) throw new AppError(enum$error.key.INVITE_TOKEN_INVALID);
-
-	const existing = await service$user.find({ email: invite.email });
-	if (existing) {
-		// account got created another way (e.g. OAuth) after the invite went out
-		await client
-			.update(invites)
-			.set({ status: 'expired' })
-			.where(eq(invites.id, invite.id));
-		throw new AppError(enum$error.key.EMAIL_ALREADY_EXISTS);
-	}
-
-	if (input.username) {
-		const taken = await service$user.find({ username: input.username });
-		if (taken) throw new AppError(enum$error.key.USERNAME_ALREADY_EXISTS);
-	}
-
 	const hash = await utils$password.hash(input.password);
-	const user = await service$user.create({
-		email: invite.email,
-		name: input.name,
-		username: input.username ?? null,
-		hash,
-		emailVerifiedAt: new Date(), // the invite link proved inbox control
-	});
 
-	await client
-		.update(invites)
-		.set({ status: 'accepted', accepted_at: new Date(), user_id: user.id })
-		.where(eq(invites.id, invite.id));
+	// Claim the invite and create the user in one transaction: the conditional
+	// UPDATE lets exactly one of two concurrent accepts through, and a taken
+	// email or username (unique constraints) rolls the claim back.
+	const { invite, user } = await client
+		.transaction(async (tx) => {
+			const now = new Date();
+			const [claimed] = await tx
+				.update(invites)
+				.set({ status: 'accepted', accepted_at: now })
+				.where(
+					and(
+						eq(invites.token_hash, tokenHash),
+						eq(invites.status, 'pending'),
+						gt(invites.expires_at, now),
+					),
+				)
+				.returning();
+			if (!claimed) throw new AppError(enum$error.key.INVITE_TOKEN_INVALID);
+
+			const created = await service$user.create(
+				{
+					email: claimed.email,
+					name: input.name,
+					username: input.username ?? null,
+					hash,
+					emailVerifiedAt: now, // the invite link proved inbox control
+				},
+				tx,
+			);
+			await tx
+				.update(invites)
+				.set({ user_id: created.id })
+				.where(eq(invites.id, claimed.id));
+			return { invite: claimed, user: created };
+		})
+		.catch(async (error: unknown) => {
+			// The account was created another way (e.g. OAuth) after the invite
+			// went out: the invite is dead.
+			if (
+				error instanceof AppError &&
+				error.key === enum$error.key.EMAIL_ALREADY_EXISTS
+			) {
+				await __expireByToken(tokenHash);
+			}
+			throw error;
+		});
 
 	const { tokens } = await service$session.issue(user, meta); // auto-issue
 	log.info(
@@ -125,6 +131,15 @@ async function accept(
 		'invite.accept: user created',
 	);
 	return tokens;
+}
+
+async function __expireByToken(tokenHash: string) {
+	await pg()
+		.update(invites)
+		.set({ status: 'expired' })
+		.where(
+			and(eq(invites.token_hash, tokenHash), eq(invites.status, 'pending')),
+		);
 }
 
 // --- revoke ---------------------------------------------------------

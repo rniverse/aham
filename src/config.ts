@@ -1,5 +1,31 @@
 import { boundedParseInt, duration, environment as env } from '@rniverse/utils';
 
+const PRODUCTION = 'production';
+
+/**
+ * Required in production; the localhost default only keeps local dev
+ * zero-config. `env.required(name, fallback)` alone never throws, so a
+ * missing production value would silently point at localhost.
+ */
+function __devDefault(name: string, fallback: string): string {
+	if (env.get('NODE_ENV') === PRODUCTION) return env.required(name);
+	return env.required(name, fallback);
+}
+
+/** A base64 PEM from env, required: a missing key fails at boot, not at first use. */
+function __pem(name: string): string {
+	return Buffer.from(env.required(name), 'base64').toString('utf-8');
+}
+
+/** A comma-separated env list, trimmed, blanks dropped. */
+function __list(name: string, fallback: string): string[] {
+	return env
+		.get(name, fallback)
+		.split(',')
+		.map((s) => s.trim())
+		.filter(Boolean);
+}
+
 export const config = Object.freeze({
 	get environment() {
 		return env.get('NODE_ENV', 'development');
@@ -14,7 +40,7 @@ export const config = Object.freeze({
 	services: {
 		notify: {
 			get url() {
-				return env.required('NOTIFY_SERVICE_URL', 'http://localhost:3001');
+				return __devDefault('NOTIFY_SERVICE_URL', 'http://localhost:3001');
 			},
 			get health() {
 				return env.get('NOTIFY_HEALTH_PATH', '/api/health/ready');
@@ -37,10 +63,10 @@ export const config = Object.freeze({
 
 	url: {
 		get auth() {
-			return env.required('AUTH_SERVICE_URL', 'http://localhost:3000');
+			return __devDefault('AUTH_SERVICE_URL', 'http://localhost:3000');
 		},
 		get client() {
-			return env.required('CLIENT_URL', 'http://localhost:5173');
+			return __devDefault('CLIENT_URL', 'http://localhost:5173');
 		},
 	},
 
@@ -52,25 +78,17 @@ export const config = Object.freeze({
 
 	cors: {
 		get origins() {
-			return env
-				.get('CORS_ORIGINS', '*')
-				.split(',')
-				.map((s) => s.trim())
-				.filter(Boolean);
+			return __list('CORS_ORIGINS', '*');
 		},
 	},
 
 	jwt: {
 		key: {
 			get private() {
-				return Buffer.from(env.get('JWT_PRIVATE_KEY', ''), 'base64').toString(
-					'utf-8',
-				);
+				return __pem('JWT_PRIVATE_KEY');
 			},
 			get public() {
-				return Buffer.from(env.get('JWT_PUBLIC_KEY', ''), 'base64').toString(
-					'utf-8',
-				);
+				return __pem('JWT_PUBLIC_KEY');
 			},
 			get id() {
 				return env.get('JWT_KEY_ID', 'auth-key-1');
@@ -101,6 +119,27 @@ export const config = Object.freeze({
 		},
 		get redirectURI() {
 			return env.get('GOOGLE_REDIRECT_URI', '');
+		},
+	},
+
+	oauth: {
+		/**
+		 * Origins a sign-in may send the browser back to (with its one-time
+		 * exchange code). Default: the client app's own origin only.
+		 */
+		get redirectOrigins() {
+			return __list(
+				'OAUTH_REDIRECT_ORIGINS',
+				new URL(config.url.client).origin,
+			);
+		},
+		/** Per-call timeout for the provider's token and profile endpoints. */
+		get timeoutMs() {
+			return boundedParseInt(process.env.OAUTH_TIMEOUT_MS, {
+				min: 1_000,
+				max: 60_000,
+				fallback: 10_000,
+			});
 		},
 	},
 

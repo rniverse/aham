@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'bun:test';
+import { config } from '@config';
+import { enum$error } from '@enums/errors.enum';
 import { pg } from '@connections';
 import { invites, oauth_accounts, users } from '@db/schema';
 import { eq } from '@rniverse/connectors/drizzle';
@@ -31,7 +33,8 @@ describe('GET /api/oauth/:provider/start', () => {
 	it('callback redirects to the custom ?redirect= url when provided', async () => {
 		const app = await getApp();
 		const email = uniqueEmail('redir');
-		const custom = 'http://localhost:4000';
+		// An allowed origin (the client app's, by default) with its own path.
+		const custom = `${new URL(config.url.client).origin}/after-sign-in`;
 		const spy = mockGoogleOAuth({ email });
 		try {
 			const start = await app.handle(
@@ -47,7 +50,7 @@ describe('GET /api/oauth/:provider/start', () => {
 				),
 			);
 			const loc = new URL(cb.headers.get('location') ?? '');
-			expect(loc.origin).toBe(custom);
+			expect(`${loc.origin}${loc.pathname}`).toBe(custom);
 			expect(loc.searchParams.get('code')).toBeTruthy();
 		} finally {
 			spy.mockRestore();
@@ -110,7 +113,7 @@ describe('oauth callback — new user', () => {
 		expect(inv.status).toBe('expired');
 	});
 
-	it('creates the user but errors when the provider email is unverified', async () => {
+	it('creates no user when the provider email is unverified', async () => {
 		const app = await getApp();
 		const email = uniqueEmail('gg');
 		const { status, error } = await oauthFlow(app, {
@@ -118,12 +121,24 @@ describe('oauth callback — new user', () => {
 			email_verified: false,
 		});
 		expect(status).toBe(302);
-		expect(error).toBe('EMAIL_NOT_VERIFIED');
+		expect(error).toBe('OAUTH_EMAIL_UNVERIFIED');
 
-		// current behaviour: the row is still created (flagged in the review)
-		const [row] = await pg().select().from(users).where(eq(users.email, email));
-		expect(row).toBeTruthy();
-		expect(row.email_verified_at).toBeNull();
+		const rows = await pg().select().from(users).where(eq(users.email, email));
+		expect(rows).toHaveLength(0);
+	});
+});
+
+describe('oauth start — redirect allowlist', () => {
+	it('refuses a redirect to another origin (it would receive the exchange code)', async () => {
+		const app = await getApp();
+		const res = await app.handle(
+			new Request(
+				`http://localhost/api/oauth/google/start?redirect=${encodeURIComponent('https://evil.example/steal')}`,
+			),
+		);
+		const body = (await res.json()) as { ok: boolean; error: { code: string } };
+		expect(res.status).toBe(400);
+		expect(body.error.code).toBe(enum$error.codes.OAUTH_REDIRECT_NOT_ALLOWED);
 	});
 });
 
