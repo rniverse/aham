@@ -12,8 +12,9 @@ function condition(query: FindQuery) {
 	return eq(users.username, query.username);
 }
 
-async function find(query: FindQuery) {
-	const client = pg();
+type Executor = Pick<ReturnType<typeof pg>, 'insert' | 'select' | 'update'>;
+
+async function find(query: FindQuery, client: Executor = pg()) {
 	const [user] = await client
 		.select()
 		.from(users)
@@ -46,8 +47,6 @@ function __conflict(error: unknown): never {
 	throw error;
 }
 
-type Executor = Pick<ReturnType<typeof pg>, 'insert'>;
-
 type CreateInput = {
 	email: string;
 	name?: string | null;
@@ -73,17 +72,6 @@ async function create(input: CreateInput, client: Executor = pg()) {
 		.returning()
 		.catch(__conflict);
 	return user;
-}
-
-// Only name is allowed via the generic update path.
-async function update(query: FindQuery, input: { name: string }) {
-	const client = pg();
-	const [_user] = await client
-		.update(users)
-		.set({ ...input, updated_at: new Date() })
-		.where(condition(query))
-		.returning();
-	return _user;
 }
 
 async function changePassword(id: string, hash: string) {
@@ -117,11 +105,10 @@ async function changeUsername(id: string, username: string) {
 	return user;
 }
 
-async function findOAuthAccount(query: {
-	provider: string;
-	providerAccountId: string;
-}) {
-	const client = pg();
+async function findOAuthAccount(
+	query: { provider: string; providerAccountId: string },
+	client: Executor = pg(),
+) {
 	const [row] = await client
 		.select()
 		.from(oauth_accounts)
@@ -138,8 +125,8 @@ async function findOAuthAccount(query: {
 async function linkOAuthAccount(
 	userId: string,
 	input: { provider: string; providerAccountId: string },
+	client: Executor = pg(),
 ) {
-	const client = pg();
 	const [row] = await client
 		.insert(oauth_accounts)
 		.values({
@@ -156,7 +143,6 @@ async function linkOAuthAccount(
 export const service$user = {
 	find,
 	create,
-	update,
 	change: {
 		username: changeUsername,
 		password: changePassword,

@@ -1,9 +1,11 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, type Mock, spyOn } from 'bun:test';
 import { pg } from '@connections';
-import { invites, users } from '@db/schema';
+import { invites, users, verification_tokens } from '@db/schema';
 import { enum$error } from '@enums/errors.enum';
 import { and, eq } from '@rniverse/connectors/drizzle';
-import { service$user } from '@services';
+import { password as utils$password } from '@rniverse/utils/password';
+import { service$notify, service$user } from '@services';
+import { dummyHash } from '@services/auth.service';
 import {
 	call,
 	expireInvite,
@@ -15,6 +17,11 @@ import {
 	signup,
 	uniqueEmail,
 } from '../utils';
+
+/** How many emails the (mocked, see tests/setup.ts) notify client has sent. */
+const sendCalls = () =>
+	(service$notify.send as unknown as { mock: { calls: unknown[] } }).mock.calls
+		.length;
 
 describe('POST /api/auth/invite', () => {
 	it('creates a pending invite and returns the email + expiry', async () => {
@@ -57,15 +64,25 @@ describe('POST /api/auth/invite', () => {
 		expect(body.error.code).toBe(enum$error.codes.INVITE_ALREADY_PENDING);
 	});
 
-	it('rejects an invite for an already-registered email', async () => {
+	it('answers a registered email like any other, without inviting it', async () => {
 		const app = await getApp();
 		const s = await signup(app);
+		const sends = sendCalls();
 
 		const { status, body } = await call(app, 'POST', '/api/auth/invite', {
 			body: { email: s.email },
 		});
-		expect(status).toBe(409);
-		expect(body.error.code).toBe(enum$error.codes.EMAIL_ALREADY_EXISTS);
+		// same shape as a real invite: the route can't be used to probe for accounts
+		expect(status).toBe(200);
+		expect(body.data.email).toBe(s.email);
+		expect(typeof body.data.expiresAt).toBe('string');
+
+		const pending = await pg()
+			.select()
+			.from(invites)
+			.where(and(eq(invites.email, s.email), eq(invites.status, 'pending')));
+		expect(pending).toHaveLength(0);
+		expect(sendCalls()).toBe(sends); // no email to the account holder
 	});
 
 	it('attributes the invite to the caller when a valid token is sent', async () => {
@@ -524,7 +541,7 @@ describe('validation bounds', () => {
 	const cases: Array<[string, Record<string, unknown>]> = [
 		['token missing', { name: 'A B', password: 'password123' }],
 		['password too short', { name: 'A B', password: 'short12' }],
-		['password too long', { name: 'A B', password: 'x'.repeat(33) }],
+		['password too long', { name: 'A B', password: 'x'.repeat(129) }],
 		['name too long', { name: 'x'.repeat(65), password: 'password123' }],
 		['name with double dot', { name: 'a..b', password: 'password123' }],
 		['name with trailing dot', { name: 'ab.', password: 'password123' }],
@@ -549,4 +566,240 @@ describe('validation bounds', () => {
 			expect(status).toBe(422);
 		});
 	}
+});
+
+// --- review/hardening regressions ----------------------------------------
+
+/** The notify client mock installed by tests/setup.ts. */
+const notify = () =>
+	service$notify.send as unknown as Mock<typeof service$notify.send>;
+
+describe('enumeration: no answer differs for registered addresses', () => {
+	it('forgot answers 200 for a real account even when the email cannot be sent', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		notify().mockRejectedValueOnce(new Error('notify down'));
+		const real = await requestPasswordReset(app, s.email);
+		const unknown = await requestPasswordReset(app, uniqueEmail('nobody'));
+		expect(real.status).toBe(200);
+		expect(unknown.status).toBe(200);
+
+		// the unsent token was dropped
+		const user = await service$user.find({ email: s.email });
+		const rows = await pg()
+			.select()
+			.from(verification_tokens)
+			.where(eq(verification_tokens.user_id, user?.id ?? ''));
+		expect(rows).toHaveLength(0);
+	});
+});
+
+describe('invite: failures and races', () => {
+	it('a failed send drops the invite, so a retry is not blocked as pending', async () => {
+		const app = await getApp();
+		const email = uniqueEmail('retry');
+		notify().mockRejectedValueOnce(new Error('notify down'));
+		const first = await requestInvite(app, email);
+		expect(first.status).toBe(200);
+		const after = await pg()
+			.select()
+			.from(invites)
+			.where(eq(invites.email, email));
+		expect(after).toHaveLength(0);
+
+		const retry = await requestInvite(app, email);
+		expect(retry.status).toBe(200);
+		expect(retry.inviteToken).toBeTruthy();
+	});
+
+	it('concurrent invites for one address leave exactly one pending invite', async () => {
+		const app = await getApp();
+		const email = uniqueEmail('race');
+		const results = await Promise.all(
+			[1, 2, 3, 4].map(() =>
+				call(app, 'POST', '/api/auth/invite', { body: { email } }),
+			),
+		);
+		expect(results.filter((r) => r.status === 200)).toHaveLength(1);
+		for (const r of results.filter((r) => r.status !== 200)) {
+			expect(r.status).toBe(409);
+			expect(r.body.error.code).toBe(enum$error.codes.INVITE_ALREADY_PENDING);
+		}
+		const pending = await pg()
+			.select()
+			.from(invites)
+			.where(and(eq(invites.email, email), eq(invites.status, 'pending')));
+		expect(pending).toHaveLength(1);
+	});
+
+	it('the invite link keeps a query string already in CLIENT_URL', async () => {
+		const app = await getApp();
+		const previous = process.env.CLIENT_URL;
+		process.env.CLIENT_URL = 'http://localhost:5173/join?src=mail';
+		notify().mockClear();
+		try {
+			const { inviteToken } = await requestInvite(app, uniqueEmail('link'));
+			const html = notify().mock.calls[0]?.[0].html ?? '';
+			const href = html.match(/href="([^"]+)"/)?.[1] ?? '';
+			const link = new URL(href.replaceAll('&amp;', '&'));
+			expect(link.searchParams.get('src')).toBe('mail');
+			expect(link.searchParams.get('token')).toBe(inviteToken ?? '');
+		} finally {
+			process.env.CLIENT_URL = previous;
+		}
+	});
+
+	it('the reset link keeps the path and query already in CLIENT_URL', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const previous = process.env.CLIENT_URL;
+		process.env.CLIENT_URL = 'http://localhost:5173/app/?src=mail';
+		notify().mockClear();
+		try {
+			const { resetToken } = await requestPasswordReset(app, s.email);
+			const html = notify().mock.calls[0]?.[0].html ?? '';
+			const href = html.match(/href="([^"]+)"/)?.[1] ?? '';
+			const link = new URL(href.replaceAll('&amp;', '&'));
+			expect(link.pathname).toBe('/app/reset-password');
+			expect(link.searchParams.get('src')).toBe('mail');
+			expect(link.searchParams.get('token')).toBe(resetToken ?? '');
+		} finally {
+			process.env.CLIENT_URL = previous;
+		}
+	});
+
+	it('signup with an unknown token is refused before the password is hashed', async () => {
+		const app = await getApp();
+		const hash = spyOn(utils$password, 'hash');
+		try {
+			const r = await call(app, 'POST', '/api/auth/signup', {
+				body: { token: 'garbage', name: 'A B', password: 'password123' },
+			});
+			expect(r.status).toBe(401);
+			expect(r.body.error.code).toBe(enum$error.codes.INVITE_TOKEN_INVALID);
+			expect(hash).not.toHaveBeenCalled();
+		} finally {
+			hash.mockRestore();
+		}
+	});
+});
+
+describe('password reset: everything older stops working', () => {
+	it('reset also stops access tokens already handed out (strict routes)', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const { resetToken } = await requestPasswordReset(app, s.email);
+		await call(app, 'POST', '/api/auth/password/reset', {
+			body: { token: resetToken, password: 'brand-new-pw1' },
+		});
+
+		const strict = await call(app, 'POST', '/api/auth/password/change', {
+			token: s.accessToken,
+			body: { current: 'brand-new-pw1', next: 'attacker-pw-1' },
+		});
+		expect(strict.status).toBe(401);
+		expect(strict.body.error.code).toBe(enum$error.codes.INVALID_TOKEN);
+		const username = await call(app, 'POST', '/api/user/change/username', {
+			token: s.accessToken,
+			body: { username: 'stolen' },
+		});
+		expect(username.status).toBe(401);
+
+		// a fresh sign-in after the reset is a new session and works
+		const signin = await call(app, 'POST', '/api/auth/signin', {
+			body: { email: s.email, password: 'brand-new-pw1' },
+		});
+		const fresh = await call(app, 'POST', '/api/auth/password/change', {
+			token: signin.body.data.accessToken,
+			body: { current: 'brand-new-pw1', next: 'newer-pw-123' },
+		});
+		expect(fresh.status).toBe(200);
+	});
+
+	it('using a newer reset link retires the older ones', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const older = await requestPasswordReset(app, s.email);
+		const newer = await requestPasswordReset(app, s.email);
+		const used = await call(app, 'POST', '/api/auth/password/reset', {
+			body: { token: newer.resetToken, password: 'pw-newer-123' },
+		});
+		expect(used.status).toBe(200);
+
+		const stale = await call(app, 'POST', '/api/auth/password/reset', {
+			body: { token: older.resetToken, password: 'pw-older-123' },
+		});
+		expect(stale.status).toBe(401);
+		expect(stale.body.error.code).toBe(
+			enum$error.codes.VERIFICATION_TOKEN_INVALID,
+		);
+	});
+});
+
+describe('signin: unknown-email path', () => {
+	it('a failed dummy hash is not cached: the next unknown-email signin is a plain 401', async () => {
+		const app = await getApp();
+		dummyHash.reset();
+		const hash = spyOn(utils$password, 'hash').mockRejectedValueOnce(
+			new Error('out of memory'),
+		);
+		try {
+			const body = { email: uniqueEmail('ghost'), password: 'whatever-1' };
+			const first = await call(app, 'POST', '/api/auth/signin', { body });
+			expect(first.status).toBe(500);
+			const second = await call(app, 'POST', '/api/auth/signin', { body });
+			expect(second.status).toBe(401);
+			expect(second.body.error.code).toBe(enum$error.codes.INVALID_CREDENTIALS);
+		} finally {
+			hash.mockRestore();
+		}
+	});
+});
+
+describe('field rules: names and passwords', () => {
+	for (const name of [
+		'José',
+		"O'Brien",
+		'O’Brien',
+		'Anne-Marie',
+		'李雷',
+		'J. R. R. Tolkien',
+	]) {
+		it(`accepts the name ${JSON.stringify(name)}`, async () => {
+			const app = await getApp();
+			const s = await signup(app, { name });
+			const me = await call(app, 'GET', '/api/user/me', {
+				token: s.accessToken,
+			});
+			expect(me.body.data.name).toBe(name);
+		});
+	}
+
+	it('stores a decomposed name in NFC', async () => {
+		const app = await getApp();
+		const s = await signup(app, { name: 'Jose\u0301' });
+		const me = await call(app, 'GET', '/api/user/me', {
+			token: s.accessToken,
+		});
+		expect(me.body.data.name).toBe('José');
+	});
+
+	it('accepts a long passphrase (up to 128)', async () => {
+		const app = await getApp();
+		const password = 'correct horse battery staple '.repeat(4).slice(0, 128);
+		const s = await signup(app, { password });
+		const signin = await call(app, 'POST', '/api/auth/signin', {
+			body: { email: s.email, password },
+		});
+		expect(signin.status).toBe(200);
+	});
+
+	it('a password typed decomposed at signup signs in when typed composed', async () => {
+		const app = await getApp();
+		const s = await signup(app, { password: 'cafe\u0301-latte-1' });
+		const signin = await call(app, 'POST', '/api/auth/signin', {
+			body: { email: s.email, password: 'café-latte-1' },
+		});
+		expect(signin.status).toBe(200);
+	});
 });

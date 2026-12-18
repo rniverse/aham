@@ -1,12 +1,36 @@
 import { describe, expect, it } from 'bun:test';
+import { pg } from '@connections';
+import { refresh_tokens } from '@db/schema';
 import { enum$error } from '@enums/errors.enum';
+import { eq } from '@rniverse/connectors/drizzle';
+import { utils$token } from '@utils/token.util';
 import {
+	type App,
+	ageRotation,
 	call,
 	expireRefreshToken,
 	getApp,
 	holdRefreshToken,
 	signup,
 } from '../utils';
+
+/** A token pair is live: it refreshes and passes a strict route. */
+async function expectWorking(
+	app: App,
+	tokens: { accessToken: string; refreshToken: string } | undefined,
+) {
+	if (!tokens) throw new Error('no tokens');
+	// strict guard (blocklist checked); 404 = got past it, no invite to revoke
+	const strict = await call(app, 'POST', '/api/auth/invite/revoke', {
+		token: tokens.accessToken,
+		body: { email: 'nobody@example.com' },
+	});
+	expect(strict.status).toBe(404);
+	const next = await call(app, 'POST', '/api/session/refresh', {
+		body: { refreshToken: tokens.refreshToken },
+	});
+	expect(next.status).toBe(200);
+}
 
 describe('POST /api/session/refresh', () => {
 	it('rotates the token pair', async () => {
@@ -33,6 +57,7 @@ describe('POST /api/session/refresh', () => {
 		const results = await Promise.all([refresh(), refresh(), refresh()]);
 		const ok = results.filter((r) => r.status === 200);
 		expect(ok).toHaveLength(1);
+		await expectWorking(app, ok[0].body.data); // the losers didn't log it out
 	});
 
 	it('two refreshes that both read the token before either writes: only one succeeds', async () => {
@@ -52,6 +77,23 @@ describe('POST /api/session/refresh', () => {
 		const results = await pending;
 
 		expect(results.map((r) => r.status).sort()).toEqual([200, 401]);
+		// The loser found the token just rotated: a 401 for it, but the
+		// winner's new pair must still work (no family kill).
+		const winner = results.find((r) => r.status === 200);
+		await expectWorking(app, winner?.body.data);
+	});
+
+	it('presenting a token again right after it rotated keeps the session alive', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const first = await call(app, 'POST', '/api/session/refresh', {
+			body: { refreshToken: s.refreshToken },
+		});
+		const again = await call(app, 'POST', '/api/session/refresh', {
+			body: { refreshToken: s.refreshToken },
+		});
+		expect(again.status).toBe(401); // never a second pair...
+		await expectWorking(app, first.body.data); // ...but no family kill
 	});
 
 	it('revokes the whole family when a rotated token is replayed', async () => {
@@ -63,7 +105,8 @@ describe('POST /api/session/refresh', () => {
 		});
 		expect(first.status).toBe(200);
 
-		// replay the original (now-rotated) token
+		// replay the original (now-rotated) token, past the grace window
+		await ageRotation(s.refreshToken);
 		const replay = await call(app, 'POST', '/api/session/refresh', {
 			body: { refreshToken: s.refreshToken },
 		});
@@ -112,6 +155,7 @@ describe('POST /api/session/refresh', () => {
 		await call(app, 'POST', '/api/session/refresh', {
 			body: { refreshToken: s.refreshToken },
 		});
+		await ageRotation(s.refreshToken);
 		await call(app, 'POST', '/api/session/refresh', {
 			body: { refreshToken: s.refreshToken },
 		}); // reuse -> old family blocklisted
@@ -128,6 +172,48 @@ describe('POST /api/session/refresh', () => {
 });
 
 describe('POST /api/session/revoke', () => {
+	it('logout also stops the access token on strict routes', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		await call(app, 'POST', '/api/session/revoke', {
+			body: { refreshToken: s.refreshToken },
+		});
+		const strict = await call(app, 'POST', '/api/auth/password/change', {
+			token: s.accessToken,
+			body: { current: s.password, next: 'after-logout-1' },
+		});
+		expect(strict.status).toBe(401);
+		expect(strict.body.error.code).toBe(enum$error.codes.INVALID_TOKEN);
+
+		// another session of the same user is untouched
+		const other = await call(app, 'POST', '/api/auth/signin', {
+			body: { email: s.email, password: s.password },
+		});
+		await expectWorking(app, other.body.data);
+	});
+
+	it('revoking an already-revoked token leaves its revoked_at as it was', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		await call(app, 'POST', '/api/session/revoke', {
+			body: { refreshToken: s.refreshToken },
+		});
+		const hash = await utils$token.digest(s.refreshToken);
+		const read = async () =>
+			(
+				await pg()
+					.select()
+					.from(refresh_tokens)
+					.where(eq(refresh_tokens.token_hash, hash))
+			)[0]?.revoked_at?.getTime();
+		const before = await read();
+		await Bun.sleep(5);
+		await call(app, 'POST', '/api/session/revoke', {
+			body: { refreshToken: s.refreshToken },
+		});
+		expect(await read()).toBe(before);
+	});
+
 	it('revokes a refresh token', async () => {
 		const app = await getApp();
 		const s = await signup(app);

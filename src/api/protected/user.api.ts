@@ -14,6 +14,9 @@ export const userAPI = new Elysia({ prefix: '/user' })
 		if (!record) throw new AppError(enum$error.key.NOT_FOUND);
 		return ok(sanitize(record));
 	})
+	// Irreversible (a username is set once): strict, so a token from a revoked
+	// or stolen session is refused. Applies only to routes registered below.
+	.use(guard.strict)
 	.post(
 		'/change/username',
 		async ({ body, user }) => {

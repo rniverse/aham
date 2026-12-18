@@ -1,16 +1,22 @@
 import { duration } from '@rniverse/utils/duration';
 import { environment as env } from '@rniverse/utils/env';
 import { boundedParseInt } from '@rniverse/utils/generic';
+import { log } from '@rniverse/utils/logger';
 
-const PRODUCTION = 'production';
+/** Both spellings are in use; either one means production. */
+const PRODUCTION = new Set(['production', 'prod']);
+
+function __isProduction(): boolean {
+	return PRODUCTION.has(env.get('NODE_ENV', '').toLowerCase());
+}
 
 /**
- * Required in production; the localhost default only keeps local dev
- * zero-config. `env.required(name, fallback)` alone never throws, so a
- * missing production value would silently point at localhost.
+ * Required in production; the dev default only keeps local dev zero-config.
+ * `env.required(name, fallback)` alone never throws, so a missing production
+ * value would silently fall back to a dev value.
  */
 function __devDefault(name: string, fallback: string): string {
-	if (env.get('NODE_ENV') === PRODUCTION) return env.required(name);
+	if (__isProduction()) return env.required(name);
 	return env.required(name, fallback);
 }
 
@@ -31,6 +37,11 @@ function __list(name: string, fallback: string): string[] {
 export const config = Object.freeze({
 	get environment() {
 		return env.get('NODE_ENV', 'development');
+	},
+
+	/** NODE_ENV is `production` or `prod`. */
+	get isProduction() {
+		return __isProduction();
 	},
 
 	// Every connection's client name (Postgres `application_name`) —
@@ -79,8 +90,9 @@ export const config = Object.freeze({
 	},
 
 	cors: {
+		/** Any origin (`*`) only as a dev default; production must name its list. */
 		get origins() {
-			return __list('CORS_ORIGINS', '*');
+			return __list('CORS_ORIGINS', __devDefault('CORS_ORIGINS', '*'));
 		},
 	},
 
@@ -113,14 +125,14 @@ export const config = Object.freeze({
 	google: {
 		client: {
 			get id() {
-				return env.get('GOOGLE_CLIENT_ID', '');
+				return __devDefault('GOOGLE_CLIENT_ID', '');
 			},
 			get secret() {
-				return env.get('GOOGLE_CLIENT_SECRET', '');
+				return __devDefault('GOOGLE_CLIENT_SECRET', '');
 			},
 		},
 		get redirectURI() {
-			return env.get('GOOGLE_REDIRECT_URI', '');
+			return __devDefault('GOOGLE_REDIRECT_URI', '');
 		},
 	},
 
@@ -152,3 +164,51 @@ export const config = Object.freeze({
 		},
 	},
 });
+
+/**
+ * Read every setting once and fail fast, listing every problem, instead of
+ * booting healthy and failing on the first request that needs a missing
+ * value (an invite after its row was written, an OAuth callback whose error
+ * handler itself throws). Called at the top of `init()`.
+ */
+export function validateConfig(): void {
+	const problems: string[] = [];
+	const check = (read: () => unknown) => {
+		try {
+			read();
+		} catch (error) {
+			problems.push(error instanceof Error ? error.message : String(error));
+		}
+	};
+	const url = (name: string, read: () => string) =>
+		check(() => {
+			const value = read();
+			if (!URL.canParse(value)) throw new Error(`${name} is not a URL`);
+		});
+
+	check(() => config.appName);
+	check(() => config.database.url);
+	check(() => config.jwt.key.private);
+	check(() => config.jwt.key.public);
+	check(() => duration.toSeconds(config.jwt.ttl.accessToken));
+	check(() => config.invite.ttl);
+	url('AUTH_SERVICE_URL', () => config.url.auth);
+	url('CLIENT_URL', () => config.url.client);
+	url('NOTIFY_SERVICE_URL', () => config.services.notify.url);
+	check(() => config.oauth.redirectOrigins);
+	check(() => config.cors.origins);
+	check(() => config.google.client.id);
+	check(() => config.google.client.secret);
+	if (config.isProduction) {
+		url('GOOGLE_REDIRECT_URI', () => config.google.redirectURI);
+	}
+
+	if (problems.length > 0) {
+		throw new Error(`Invalid configuration:\n- ${problems.join('\n- ')}`);
+	}
+	if (config.isProduction && config.cors.origins.includes('*')) {
+		log.warn(
+			'config: CORS_ORIGINS is "*" in production — credentialed calls (the OAuth state cookie) will not work cross-origin',
+		);
+	}
+}

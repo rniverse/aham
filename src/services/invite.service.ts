@@ -2,7 +2,7 @@ import { config } from '@config';
 import { pg } from '@connections';
 import { invites } from '@db/schema';
 import { AppError, enum$error } from '@enums/errors.enum';
-import { and, desc, eq, gt } from '@rniverse/connectors/drizzle';
+import { and, eq, gt, lte } from '@rniverse/connectors/drizzle';
 import { date } from '@rniverse/utils/datetime';
 import { ulid } from '@rniverse/utils/id';
 import { log } from '@rniverse/utils/logger';
@@ -11,36 +11,46 @@ import type { RequestMeta } from '@utils';
 import { utils$token } from '@utils/token.util';
 import { service$notify } from './notify.service';
 import { service$session } from './session.service';
-import { service$user } from './user.service';
+import { service$user, uniqueViolation } from './user.service';
 
 // --- create -----------------------------------------------------------
 
+/** Partial unique index: at most one pending invite per address. */
+const PENDING_INVITE_INDEX = 'invites_email_pending_unique';
+
+/**
+ * Always answers the same way whether or not the address has an account, so
+ * this public route can't be used to probe for accounts: an existing account
+ * gets no invite (and no email), the caller still sees the usual response.
+ */
 async function create(input: { email: string; invitedBy: string | null }) {
 	const client = pg();
+	const expiresAt = date().add(config.invite.ttl, 'second').toDate();
 
 	const user = await service$user.find({ email: input.email });
-	if (user) throw new AppError(enum$error.key.EMAIL_ALREADY_EXISTS);
-
-	const [latest] = await client
-		.select()
-		.from(invites)
-		.where(eq(invites.email, input.email))
-		.orderBy(desc(invites.created_at))
-		.limit(1);
-
-	if (latest?.status === 'pending') {
-		if (latest.expires_at > new Date()) {
-			throw new AppError(enum$error.key.INVITE_ALREADY_PENDING);
-		}
-		// stale pending row — mark it expired, then issue a fresh one
-		await client
-			.update(invites)
-			.set({ status: 'expired' })
-			.where(eq(invites.id, latest.id));
+	if (user) {
+		log.info('invite.create: address already has an account, nothing sent');
+		return { email: input.email, expiresAt };
 	}
+
+	// A pending invite past its expiry no longer counts: retire it so the
+	// partial unique index lets a fresh one in.
+	const now = new Date();
+	await client
+		.update(invites)
+		.set({ status: 'expired' })
+		.where(
+			and(
+				eq(invites.email, input.email),
+				eq(invites.status, 'pending'),
+				lte(invites.expires_at, now),
+			),
+		);
 
 	const rawToken = utils$token.random();
 	const tokenHash = await utils$token.digest(rawToken);
+	// The unique index, not a read first, decides between concurrent invites
+	// for one address: a read let all of them through.
 	const [invite] = await client
 		.insert(invites)
 		.values({
@@ -49,20 +59,39 @@ async function create(input: { email: string; invitedBy: string | null }) {
 			token_hash: tokenHash,
 			invited_by: input.invitedBy,
 			status: 'pending',
-			expires_at: date().add(config.invite.ttl, 'second').toDate(),
-			created_at: new Date(),
+			expires_at: expiresAt,
+			created_at: now,
 		})
-		.returning();
+		.returning()
+		.catch((error: unknown) => {
+			if (uniqueViolation(error) === PENDING_INVITE_INDEX) {
+				throw new AppError(enum$error.key.INVITE_ALREADY_PENDING);
+			}
+			throw error;
+		});
 
-	const link = `${config.url.client}?token=${rawToken}`;
-	await service$notify.send({
-		to: invite.email,
-		subject: "You've been invited",
-		html: `<p>You've been invited to join. <a href="${link}">Accept your invite</a></p>`,
-	});
-	log.info({ inviteId: invite.id }, 'invite.create: sent');
+	const link = new URL(config.url.client);
+	link.searchParams.set('token', rawToken);
+	try {
+		await service$notify.send({
+			to: invite.email,
+			subject: "You've been invited",
+			html: `<p>You've been invited to join. <a href="${link}">Accept your invite</a></p>`,
+		});
+		log.info({ inviteId: invite.id }, 'invite.create: sent');
+	} catch (error) {
+		// Nobody has the token, so the row is dead weight that would block a
+		// retry with INVITE_ALREADY_PENDING: drop it. The caller gets the usual
+		// answer — a 502 here, but not for a registered address, would tell
+		// which addresses have accounts whenever notify is down.
+		await client.delete(invites).where(eq(invites.id, invite.id));
+		log.error(
+			{ inviteId: invite.id, err: error },
+			'invite.create: send failed, invite dropped',
+		);
+	}
 
-	return invite;
+	return { email: invite.email, expiresAt: invite.expires_at };
 }
 
 // --- accept (completes signup) --------------------------------------
@@ -78,6 +107,22 @@ async function accept(
 ) {
 	const client = pg();
 	const tokenHash = await utils$token.digest(input.token);
+
+	// Check the token before hashing: argon2 is deliberately expensive, and
+	// hashing first let any garbage token cost the server a full hash.
+	const [usable] = await client
+		.select({ id: invites.id })
+		.from(invites)
+		.where(
+			and(
+				eq(invites.token_hash, tokenHash),
+				eq(invites.status, 'pending'),
+				gt(invites.expires_at, new Date()),
+			),
+		)
+		.limit(1);
+	if (!usable) throw new AppError(enum$error.key.INVITE_TOKEN_INVALID);
+
 	const hash = await utils$password.hash(input.password);
 
 	// Claim the invite and create the user in one transaction: the conditional
@@ -168,8 +213,10 @@ async function revoke(input: { email: string; invitedBy: string }) {
 
 // --- expirePending (called when an account appears another way) -----
 
-async function expirePending(email: string) {
-	const client = pg();
+async function expirePending(
+	email: string,
+	client: Pick<ReturnType<typeof pg>, 'update'> = pg(),
+) {
 	await client
 		.update(invites)
 		.set({ status: 'expired' })

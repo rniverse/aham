@@ -5,6 +5,7 @@ import { enum$error } from '@enums/errors.enum';
 import { eq } from '@rniverse/connectors/drizzle';
 import { service$session } from '@services';
 import {
+	ageRotation,
 	call,
 	expiredAccessToken,
 	getApp,
@@ -183,10 +184,12 @@ describe('POST /api/auth/password/change', () => {
 		const app = await getApp();
 		const s = await signup(app);
 
-		// replaying a rotated refresh token blocklists the whole family
+		// replaying a rotated refresh token (past the grace window) blocklists
+		// the whole family
 		await call(app, 'POST', '/api/session/refresh', {
 			body: { refreshToken: s.refreshToken },
 		});
+		await ageRotation(s.refreshToken);
 		await call(app, 'POST', '/api/session/refresh', {
 			body: { refreshToken: s.refreshToken },
 		});
@@ -269,8 +272,30 @@ describe('POST /api/auth/password/change', () => {
 		expect(short.status).toBe(422);
 		const long = await call(app, 'POST', '/api/auth/password/change', {
 			token: s.accessToken,
-			body: { current: s.password, next: 'x'.repeat(33) },
+			body: { current: s.password, next: 'x'.repeat(129) },
 		});
 		expect(long.status).toBe(422);
+	});
+});
+
+describe('invite/revoke uses the strict guard', () => {
+	it('refuses a token from a revoked session', async () => {
+		const app = await getApp();
+		const inviter = await signup(app);
+		const email = uniqueEmail('inv');
+		await requestInvite(app, email, { token: inviter.accessToken });
+		await call(app, 'POST', '/api/session/revoke', {
+			body: { refreshToken: inviter.refreshToken },
+		});
+		const { status } = await call(app, 'POST', '/api/auth/invite/revoke', {
+			token: inviter.accessToken,
+			body: { email },
+		});
+		expect(status).toBe(401);
+		const [row] = await pg()
+			.select()
+			.from(invites)
+			.where(eq(invites.email, email));
+		expect(row.status).toBe('pending');
 	});
 });

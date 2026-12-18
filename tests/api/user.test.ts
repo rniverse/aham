@@ -155,3 +155,26 @@ describe('POST /api/user/change/username', () => {
 		});
 	}
 });
+
+describe('irreversible routes use the strict guard', () => {
+	it('change/username refuses a token from a revoked session', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		await call(app, 'POST', '/api/session/revoke', {
+			body: { refreshToken: s.refreshToken },
+		});
+		const { status, body } = await call(
+			app,
+			'POST',
+			'/api/user/change/username',
+			{ token: s.accessToken, body: { username: 'stolen_name' } },
+		);
+		expect(status).toBe(401);
+		expect(body.error.code).toBe(enum$error.codes.INVALID_TOKEN);
+
+		// /me stays on the base guard
+		const me = await call(app, 'GET', '/api/user/me', { token: s.accessToken });
+		expect(me.status).toBe(200);
+		expect(me.body.data.username).toBeNull();
+	});
+});

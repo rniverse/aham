@@ -1,5 +1,11 @@
 import { t } from '@rniverse/utils/valibot'; // = valibot
-import { email, name, password, username } from '@schema/fields';
+import {
+	email,
+	name,
+	password,
+	passwordAttempt,
+	username,
+} from '@schema/fields';
 
 export const schema$auth = {
 	invite: {
@@ -14,13 +20,13 @@ export const schema$auth = {
 	}),
 	signin: t.object({
 		email,
-		password: t.string(), // presence only — don't re-enforce minLength on login
+		password: passwordAttempt, // no length rules on login, only NFC
 	}),
 	password: {
 		forgot: t.object({ email }),
 		reset: t.object({ token: t.string(), password }),
 		change: t.object({
-			current: t.string(),
+			current: passwordAttempt,
 			next: password,
 		}),
 	},

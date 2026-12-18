@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { config } from '@config';
 import { randomToken, sha256hex } from '@rniverse/utils/crypto';
 import { jose } from '@rniverse/utils/jose'; // the whole `jose` library, re-exported — no separate dependency needed
@@ -26,9 +27,28 @@ async function jwks() {
 	};
 }
 
+/**
+ * A PKCE pair (RFC 7636, S256): the verifier stays server-side, the
+ * challenge goes to the provider in the authorize URL.
+ */
+function pkce() {
+	const verifier = randomToken(32); // base64url, 43 chars
+	const challenge = createHash('sha256').update(verifier).digest('base64url');
+	return { verifier, challenge };
+}
+
+/** Constant-time string equality (for comparing secrets such as `state`). */
+function same(a: string, b: string) {
+	const left = Buffer.from(a);
+	const right = Buffer.from(b);
+	return left.length === right.length && timingSafeEqual(left, right);
+}
+
 export const utils$token = {
 	sign,
 	jwks,
+	pkce,
+	same,
 	random: randomToken,
 	digest: sha256hex,
 };

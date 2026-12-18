@@ -1,11 +1,12 @@
 import { createAPI } from '@api';
 import { wellknownAPI } from '@api/public/wellknown.api';
-import { config } from '@config';
+import { config, validateConfig } from '@config';
 import { connections } from '@connections';
 import { BOOTSTRAP_ERRORS } from '@enums/errors.enum';
 import { boot, createApp, Elysia, listen } from '@rniverse/shared/elysia';
 
 export const init = async () => {
+	validateConfig(); // fail at boot, not at the first request that needs a value
 	await connections().init();
 
 	// wellknownAPI is mounted at root — /.well-known/jwks.json, not under
