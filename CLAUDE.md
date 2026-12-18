@@ -78,17 +78,17 @@ Three Elysia plugins in `middlewares/auth.middleware.ts`, built by `middleware.a
 ### Token mechanics
 
 - **Access token:** RS256, 15-min TTL, claims `{ sub, fid }`. Never individually revocable — stateless by design; strict routes refuse it once its family is blocklisted (reuse kill, logout, password reset).
-- **Refresh token:** raw random value (SHA-256 hashed before storage, never stored raw). Rotation on every `session/refresh` call; claim + issue + `replaced_by` run in one transaction. Reuse of an already-rotated token revokes the entire family and adds `blocklist:fid:{family_id}` to the cache for 24 h — unless it was rotated less than 30 s ago (a concurrent refresh), which only gets a 401.
+- **Refresh token:** raw random value (SHA-256 hashed before storage, never stored raw). Rotation on every `session/refresh` call; claim + issue + `replaced_by` run in one transaction. Reuse of an already-rotated token revokes the entire family and adds `blocklist:fid:{family_id}` to the cache for 24 h — unless it was rotated less than 30 s ago *and* is presented from the same IP + User-Agent as the request that rotated it (a concurrent refresh from another tab), which only gets a 401.
 - **Verification:** signature + expiry + issuer for every guard; `guard.strict` additionally runs the verifier's `check` (blocklisted family or user). A bad token always maps to the same `INVALID_TOKEN` error regardless of which check failed.
 - JWT keys are provided as base64-encoded PEM via `JWT_PRIVATE_KEY` / `JWT_PUBLIC_KEY` env vars. Use `bun run generate-keys` to generate them.
 
 ### OAuth flow
 
-`oauth$base.create(config)` in `services/oauth/base.service.ts` is the composable builder — provider files supply only their URLs, credentials, and a `mapper.profile()` function. CSRF state is cached for 10 min (single-use) and bound to the browser by the `aham_oauth_state` cookie set at `/start`; providers with `pkce: true` (Google) use PKCE S256. The provider's `sub` decides who signs in (linked account first; email only for a first-time identity, verified, NFC + lowercased, create + link in one transaction). Tokens never appear in the callback redirect URL and are never stored: `callback()` stores only `{ userId, ip, userAgent }` behind a 60-second single-use code, and `POST /api/oauth/exchange` mints the session.
+`oauth$base.create(config)` in `services/oauth/base.service.ts` is the composable builder — provider files supply only their URLs, credentials, and a `mapper.profile()` function. CSRF state is cached for 10 min (single-use) and bound to the browser by the `aham_oauth_state` cookie set at `/start`; providers with `pkce: true` (Google) use PKCE S256. The provider's `sub` decides who signs in (linked account first; email only for a first-time identity, verified, NFC + lowercased, create + link in one transaction). Tokens never appear in the callback redirect URL and are never stored: `callback()` stores only `{ userId, ip, userAgent, binding, at }` behind a 60-second single-use code and sets the `aham_oauth_exchange` cookie (`binding` = its SHA-256); `POST /api/oauth/exchange` requires that cookie, refuses a ticket older than a password reset of the user, and mints the session. Clients call `/start` and `/exchange` with `credentials: 'include'` from a same-site origin listed in `CORS_ORIGINS`. Both cookies are Secure when `AUTH_SERVICE_URL` is https.
 
 ### Cache / blocklist
 
-`service$cache` is a Postgres-backed key/value store (`cache_entries` table) intended to be swappable for Redis later — only `cache.service.ts` would change. `service$blocklist` is a thin wrapper over `service$cache` that manages key shapes; callers never format keys directly. Every `acquire` sweeps up to 100 expired rows.
+`service$cache` is a Postgres-backed key/value store (`cache_entries` table) intended to be swappable for Redis later — only `cache.service.ts` would change. `service$blocklist` is a thin wrapper over `service$cache` that manages key shapes; callers never format keys directly. Every `acquire` sweeps up to 100 expired rows (a failed sweep is logged and skipped).
 
 ### Path aliases
 

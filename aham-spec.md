@@ -277,9 +277,14 @@ chronologically.
   `blocklist:fid:{family_id}` is set for 24 hours (chosen as a buffer
   comfortably longer than any already-issued access token's 15-minute
   life). **Grace window:** a token rotated (`replaced_by` set) less than
-  30 seconds ago only gets `INVALID_TOKEN` — that is a concurrent refresh
-  (two tabs, a retried request) losing the race, and killing the family
-  would log out the winner too.
+  30 seconds ago, presented from the same IP and User-Agent as the
+  request that rotated it (the replacement row's `ip` / `user_agent`),
+  only gets `INVALID_TOKEN` — that is a concurrent refresh (two tabs of
+  one browser) losing the race, and killing the family would log out the
+  winner too. From any other client it is reuse and kills the family: a
+  thief who refreshed first would otherwise keep the session while the
+  real client was quietly logged out. A client whose own refresh response
+  was dropped still gets a 401 and must sign in again.
 - **Logout (`session/revoke`)** revokes the token's family and blocklists
   it for the access-token lifetime (+1 min). **Password reset** revokes
   every refresh token of the user and blocklists every family that minted
@@ -341,10 +346,14 @@ control — there is no separate email-verification step or endpoint.
   - If a **user** already exists for that email, nothing is created or
     sent, and the response is the usual `{ email, expiresAt }` — the public
     route must not reveal which addresses have accounts.
-  - If a **non-expired `pending` invite** already exists for that email →
-    `INVITE_ALREADY_PENDING` (409). A partial unique index
+  - If a **non-expired `pending` invite** already exists for that email,
+    nothing new is created or sent and the response is the usual
+    `{ email, expiresAt }` (a 409 here told an unknown address, 200 then
+    409, from a registered one, 200 then 200). A partial unique index
     (`invites_email_pending_unique`, `email` where `status = 'pending'`)
-    enforces this, so concurrent invites can't both get in. If the prior
+    enforces one pending invite, so concurrent invites can't both get in;
+    the losers get the same 200. `INVITE_ALREADY_PENDING` stays in the
+    registry but is no longer returned. If the prior
     invite is expired, it is flipped to `expired` and a fresh row is
     issued (its expiry is never bumped in place).
   - If the email can't be sent (notify down), the new row is deleted (so a
@@ -443,7 +452,7 @@ control — there is no separate email-verification step or endpoint.
   removed it — the same state can never be presented twice.
 - **State bound to the browser:** `start` also sets the state as a cookie
   (`aham_oauth_state`, HttpOnly, SameSite=Lax, `Path=/api/oauth`, 10 min,
-  Secure outside `NODE_ENV=test`); the callback requires the cookie to
+  Secure when `AUTH_SERVICE_URL` is https); the callback requires the cookie to
   equal `state` and clears it. Without this, an attacker could send a
   victim's browser to a callback URL with the attacker's own state and
   code (login CSRF). The client must therefore call `start` with
@@ -474,7 +483,7 @@ control — there is no separate email-verification step or endpoint.
 - **Tokens never appear in the callback redirect URL.** A raw access/
   refresh pair in a URL would leak into browser history, server logs, and
   `Referer` headers. Instead, `callback()` stores only the session
-  parameters (`{ userId, ip, userAgent }` — never a token) behind a
+  parameters (`{ userId, ip, userAgent, binding, at }` — never a token) behind a
   short-lived (60s), single-use random code (`oauth:exchange:{code}`,
   written via the same collision-checked acquire-and-retry loop as the CSRF
   state) and redirects with only that code; a separate `POST
@@ -485,12 +494,26 @@ control — there is no separate email-verification step or endpoint.
   explicitly requested — it was made unilaterally as a security correction
   while implementing the callback route, and is called out here for
   visibility.
+- **Exchange code bound to the browser:** the callback also sets
+  `aham_oauth_exchange` (HttpOnly, SameSite=Lax,
+  `Path=/api/oauth/exchange`, 60 s, Secure when `AUTH_SERVICE_URL` is
+  https) to a random value whose SHA-256 is the ticket's `binding`.
+  `exchange` requires that cookie (constant-time compare) before it pops
+  the code, and clears it; a code presented without it is refused with
+  `INVALID_TOKEN` and stays usable by its own browser. Without this, an
+  attacker could finish their own sign-in, send the victim
+  `CLIENT_URL?code=<attacker's code>`, and sign the victim in as the
+  attacker. The client calls `exchange` with credentials from a same-site
+  origin listed in `CORS_ORIGINS`.
+- **Logout everywhere reaches pending sign-ins:** a password reset marks
+  the user (`session:revoked:user:{id}`, 5 min); `exchange` refuses a
+  ticket whose callback (`at`) came before that mark.
 
 ## 9. API surface
 
 | Route | Auth | Notes |
 |---|---|---|
-| `POST auth/invite` | public (soft) | `{ email }`; creates a pending invite, sends link. `invited_by` = caller when signed in. 409 if a valid pending invite already exists; a registered address gets the normal answer and nothing is sent. Returns `{ email, expiresAt }` |
+| `POST auth/invite` | public (soft) | `{ email }`; creates a pending invite, sends link. `invited_by` = caller when signed in. A registered address, or one with a valid pending invite, gets the normal answer and nothing is created or sent. Returns `{ email, expiresAt }` |
 | `POST auth/invite/revoke` | protected (strict) | `{ email }`; owner-only, revokes the caller's pending invite. 404 otherwise |
 | `POST auth/signup` | public | `{ token, name, username?, password }`; consumes the invite, creates the user (email verified), auto-issues tokens |
 | `POST auth/signin` | public | 403 if unverified |
@@ -499,7 +522,7 @@ control — there is no separate email-verification step or endpoint.
 | `POST auth/password/change` | protected (strict) | Leaves sessions alone |
 | `GET oauth/:provider/start` | public | Returns `{ ok: true, data: { redirect: <provider-url> } }` (JSON, no 302) and sets the `aham_oauth_state` cookie (call it with credentials); optional `?redirect=<url>` sets where the callback lands on success — its origin must be in `OAUTH_REDIRECT_ORIGINS`, else 400 `OAUTH_REDIRECT_NOT_ALLOWED` |
 | `GET oauth/:provider/callback` | public | Needs the state cookie from `start`. Redirects to the `redirect` given at `start` (else `CLIENT_URL`) with `?code=...`; failures (including `?error=` from the provider and a missing `code`) always redirect to `CLIENT_URL?error=...` |
-| `POST oauth/exchange` | public | One-time code → real tokens (minted now) |
+| `POST oauth/exchange` | public | One-time code → real tokens (minted now); needs the `aham_oauth_exchange` cookie set by the callback in the same browser (call it with credentials), else 401 `INVALID_TOKEN` |
 | `GET user/me` | protected | Full profile minus `hash` |
 | `POST user/change/username` | protected (strict) | `{ username }`; set-once, 409 if already set |
 | `POST session/refresh` | public | Refresh token in **request body**, not a cookie — chosen so non-browser consumers (mobile apps, other backend services) can use it too; this was a default made without explicit confirmation and flagged as such at the time |
@@ -538,10 +561,11 @@ Error registry (key → status):
 ## 11. CORS
 
 `CORS_ORIGINS` env var: comma-separated allowlist, or the literal `*` to
-allow any origin (credentials are then not allowed). `*` is the default
-outside production only; in production `CORS_ORIGINS` is required (and
-`*` logs a warning at boot, since the OAuth state cookie needs
-credentialed calls).
+allow any origin (credentials are then not allowed). The default outside
+production is `CLIENT_URL`'s origin. In production `CORS_ORIGINS` is
+required and `*` fails boot: the OAuth `start` and `exchange` calls need
+credentials (their cookies), so with `*` every sign-in would fail. An
+explicit `*` outside production boots with a warning.
 
 ## 12. Config
 
