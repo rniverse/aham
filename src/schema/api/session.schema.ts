@@ -1,4 +1,4 @@
-import { t } from '@rniverse/utils'; // = valibot
+import { t } from '@rniverse/utils/valibot'; // = valibot
 
 const withToken = t.object({ refreshToken: t.string() });
 

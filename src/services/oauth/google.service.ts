@@ -13,6 +13,7 @@ export const service$oauth$google = oauth$base.create({
 		secret: config.google.client.secret,
 	},
 	scope: 'openid email profile',
+	pkce: true, // Google supports S256
 	mapper: {
 		profile: (raw) => ({
 			providerAccountId: raw.sub,

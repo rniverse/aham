@@ -12,7 +12,7 @@ describe('error envelope', () => {
 		expect(typeof body.error.message).toBe('string');
 	});
 
-	it('malformed JSON body → 500 INTERNAL_ERROR envelope', async () => {
+	it('malformed JSON body → 422 VALIDATION_FAILED envelope', async () => {
 		const app = await getApp();
 		const res = await app.handle(
 			new Request('http://localhost/api/auth/invite', {
@@ -25,9 +25,9 @@ describe('error envelope', () => {
 			ok: boolean;
 			error: { code: string };
 		};
-		expect(res.status).toBe(500);
+		expect(res.status).toBe(422);
 		expect(body.ok).toBe(false);
-		expect(body.error.code).toBe(enum$error.codes.INTERNAL_ERROR);
+		expect(body.error.code).toBe(enum$error.codes.VALIDATION_FAILED);
 	});
 
 	it('validation failure → 422 VALIDATION_FAILED envelope', async () => {

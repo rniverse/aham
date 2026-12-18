@@ -32,6 +32,14 @@ const list = [
 	],
 	['OAUTH_PROVIDER_UNKNOWN', 'Unknown OAuth provider', 404],
 	['EMAIL_SEND_FAILED', 'Failed to send email', 502],
+	// Append new entries at the end: codes are numbered by position, so an
+	// entry inserted above would renumber every code after it.
+	['OAUTH_REDIRECT_NOT_ALLOWED', 'This redirect address is not allowed', 400],
+	[
+		'OAUTH_PROVIDER_ERROR',
+		'The OAuth provider did not complete the sign-in',
+		400,
+	],
 ] as const;
 
 const { key, messages, codes, status, spec, AppError } = createErrorEnum(list);

@@ -14,7 +14,7 @@ export const authAPI = new Elysia({ prefix: '/auth' })
 				email: body.email,
 				invitedBy: user?.sub ?? null,
 			});
-			return ok({ email: invite.email, expiresAt: invite.expires_at });
+			return ok(invite);
 		},
 		{ body: schema$auth.invite.create },
 	)

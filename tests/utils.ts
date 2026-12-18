@@ -9,7 +9,8 @@ import {
 	verification_tokens,
 } from '@db/schema';
 import { eq, sql } from '@rniverse/connectors/drizzle';
-import { jose } from '@rniverse/utils';
+import { postgres } from '@rniverse/connectors/postgres';
+import { jose } from '@rniverse/utils/jose';
 import { utils$token } from '@utils/token.util';
 
 export type App = Awaited<ReturnType<typeof init>>;
@@ -203,6 +204,62 @@ export function mockGoogleOAuth(profile: {
 export const stateFromUrl = (url: string | null) =>
 	new URL(url ?? '').searchParams.get('state') ?? '';
 
+/** The `name=value` pair of the OAuth state cookie a /start response set. */
+export const stateCookie = (res: Response): string =>
+	res.headers
+		.getSetCookie()
+		.map((c) => c.split(';')[0])
+		.find((c) => c.startsWith('aham_oauth_state=')) ?? '';
+
+/** The `name=value` pair of the exchange cookie a callback response set. */
+export const exchangeCookie = (res: Response): string =>
+	res.headers
+		.getSetCookie()
+		.map((c) => c.split(';')[0])
+		.find((c) => c.startsWith('aham_oauth_exchange=') && !c.endsWith('=')) ??
+	'';
+
+/**
+ * POST /api/oauth/exchange the way the client does: with the browser's
+ * cookies (`cookie`, the `aham_oauth_exchange` pair; omit to send none).
+ */
+export function exchange(app: App, code: string | null, cookie?: string) {
+	return call(app, 'POST', '/api/oauth/exchange', {
+		body: { code },
+		headers: cookie ? { cookie } : {},
+	});
+}
+
+/** GET /start; returns the provider URL, its state and the state cookie. */
+export async function oauthStart(app: App, provider = 'google', query = '') {
+	const res = await app.handle(
+		new Request(`http://localhost/api/oauth/${provider}/start${query}`),
+	);
+	const { data } = (await res.json()) as { data: { redirect: string } };
+	return {
+		res,
+		url: data.redirect,
+		state: stateFromUrl(data.redirect),
+		cookie: stateCookie(res),
+	};
+}
+
+/** GET /callback with the given query string and (state) cookie. */
+export function oauthCallback(
+	app: App,
+	query: string,
+	opts: { provider?: string; cookie?: string } = {},
+) {
+	const headers: Record<string, string> = {};
+	if (opts.cookie) headers.cookie = opts.cookie;
+	return app.handle(
+		new Request(
+			`http://localhost/api/oauth/${opts.provider ?? 'google'}/callback?${query}`,
+			{ headers },
+		),
+	);
+}
+
 /**
  * Run the whole start -> callback OAuth dance with a stubbed provider fetch,
  * restoring the stub immediately after. Returns the parsed callback redirect.
@@ -215,27 +272,32 @@ export async function oauthFlow(
 		email_verified?: boolean;
 		name?: string;
 	},
-	opts: { provider?: string; failAt?: 'token' | 'userinfo' } = {},
+	opts: {
+		provider?: string;
+		failAt?: 'token' | 'userinfo';
+		/** Send this cookie at the callback instead of the one /start set. */
+		cookie?: string;
+	} = {},
 ) {
 	const provider = opts.provider ?? 'google';
 	const spy = opts.failAt
 		? mockGoogleOAuthFailure(opts.failAt)
 		: mockGoogleOAuth(profile);
 	try {
-		const start = await app.handle(
-			new Request(`http://localhost/api/oauth/${provider}/start`),
-		);
-		const { data } = (await start.json()) as { data: { redirect: string } };
-		const state = stateFromUrl(data.redirect);
-		const cb = await app.handle(
-			new Request(
-				`http://localhost/api/oauth/${provider}/callback?code=fake&state=${state}`,
-			),
-		);
+		const start = await oauthStart(app, provider);
+		const state = start.state;
+		const cb = await oauthCallback(app, `code=fake&state=${state}`, {
+			provider,
+			cookie: opts.cookie ?? start.cookie,
+		});
 		const loc = new URL(cb.headers.get('location') ?? 'http://placeholder');
 		return {
 			status: cb.status,
 			state,
+			cookie: start.cookie,
+			/** The exchange cookie the callback set (send it to /exchange). */
+			exchangeCookie: exchangeCookie(cb),
+			setCookie: cb.headers.getSetCookie(),
 			location: cb.headers.get('location'),
 			code: loc.searchParams.get('code'),
 			error: loc.searchParams.get('error'),
@@ -285,6 +347,18 @@ export async function expireRefreshToken(rawToken: string): Promise<void> {
 		.where(eq(refresh_tokens.token_hash, hash));
 }
 
+/**
+ * Make a rotated refresh token look rotated a minute ago — past the grace
+ * window in which presenting it again is taken for a concurrent refresh.
+ */
+export async function ageRotation(rawToken: string): Promise<void> {
+	const hash = await utils$token.digest(rawToken);
+	await pg()
+		.update(refresh_tokens)
+		.set({ revoked_at: new Date(Date.now() - 60_000) })
+		.where(eq(refresh_tokens.token_hash, hash));
+}
+
 /** Force a verification token to look expired. */
 export async function expireVerificationToken(rawToken: string): Promise<void> {
 	const hash = await utils$token.digest(rawToken);
@@ -305,7 +379,7 @@ export async function insertUser(over: {
 	name?: string | null;
 	emailVerified?: boolean;
 }): Promise<{ id: string; email: string }> {
-	const { ulid } = await import('@rniverse/utils');
+	const { ulid } = await import('@rniverse/utils/id');
 	const id = ulid.generate();
 	const now = new Date();
 	await pg()
@@ -336,4 +410,51 @@ export async function expiredAccessToken(claims: {
 		.setIssuer(config.url.auth)
 		.setExpirationTime(past)
 		.sign(key);
+}
+
+/**
+ * Lock one refresh-token row from a separate connection, the way a slow
+ * concurrent request would. Writes to that row wait until `release()`.
+ * `waiters(n)` resolves once n other statements are blocked on the lock.
+ */
+export async function holdRefreshToken(rawToken: string) {
+	const hash = await utils$token.digest(rawToken);
+	const sql = postgres(config.database.url, { max: 1, onnotice: () => {} });
+	let release = () => {};
+	const released = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let locked = () => {};
+	const isLocked = new Promise<void>((resolve) => {
+		locked = resolve;
+	});
+	const done = sql.begin(async (tx) => {
+		await tx`SELECT 1 FROM refresh_tokens WHERE token_hash = ${hash} FOR UPDATE`;
+		locked();
+		await released;
+	});
+	await isLocked;
+
+	const watcher = postgres(config.database.url, { max: 1, onnotice: () => {} });
+	const waiters = async (count: number, timeoutMs = 5_000) => {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			const [row] = await watcher`
+				SELECT count(*)::int AS n FROM pg_stat_activity
+				WHERE wait_event_type = 'Lock' AND datname = current_database()`;
+			if ((row?.n ?? 0) >= count) return;
+			await Bun.sleep(10);
+		}
+		throw new Error(`holdRefreshToken: ${count} waiters never showed up`);
+	};
+
+	return {
+		waiters,
+		release: async () => {
+			release();
+			await done;
+			await sql.end();
+			await watcher.end();
+		},
+	};
 }

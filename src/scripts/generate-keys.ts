@@ -1,7 +1,7 @@
 // Prints a fresh RS256 keypair as base64-encoded PEM, ready to paste into .env
 // (JWT_PRIVATE_KEY / JWT_PUBLIC_KEY). Writes nothing.
 
-import { jose } from '@rniverse/utils';
+import { jose } from '@rniverse/utils/jose';
 
 const { privateKey, publicKey } = await jose.generateKeyPair('RS256', {
 	extractable: true,

@@ -10,7 +10,9 @@ export const createAPI = async () => {
 		.use(
 			cors({
 				origin: allowAll ? true : config.cors.origins,
-				credentials: true,
+				// Reflecting every origin *with* credentials lets any site make
+				// credentialed calls; only send credentials to a named list.
+				credentials: !allowAll,
 				allowedHeaders: ['content-type', 'authorization'],
 			}),
 		)
