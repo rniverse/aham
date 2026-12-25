@@ -167,96 +167,120 @@ export async function signup(
 
 // --- oauth -------------------------------------------------------------
 
-/** Spy global fetch to answer Google's token + userinfo endpoints. */
-export function mockGoogleOAuth(profile: {
+/** Stands in for Google's signing key; its public half is served as JWKS. */
+const googleKey = await jose.generateKeyPair('RS256');
+const googleJWK = {
+	...(await jose.exportJWK(googleKey.publicKey)),
+	kid: 'google-test-key',
+	alg: 'RS256',
+};
+/** A key Google's JWKS does not list, for forged tokens. */
+export const forgedKey = await jose.generateKeyPair('RS256');
+
+export type GoogleProfile = {
 	sub?: string;
 	email: string;
 	email_verified?: boolean;
 	name?: string;
-}) {
-	return spyOn(globalThis, 'fetch').mockImplementation((async (input: any) => {
-		const url: string =
-			typeof input === 'string'
-				? input
-				: input instanceof URL
-					? input.href
-					: input.url;
+};
 
+export type IdTokenOverrides = {
+	/** Replace claims; `undefined` drops one. */
+	claims?: Record<string, unknown>;
+	key?: typeof googleKey.privateKey;
+	expiresAt?: number;
+};
+
+const urlOf = (input: any): string =>
+	typeof input === 'string'
+		? input
+		: input instanceof URL
+			? input.href
+			: input.url;
+
+/**
+ * Spy global fetch to answer Google's token and JWKS endpoints. The test
+ * passes the start URL's nonce as the provider `code`, so the id_token can
+ * carry it back.
+ */
+export function mockGoogleOAuth(
+	profile: GoogleProfile,
+	overrides: IdTokenOverrides = {},
+) {
+	return spyOn(globalThis, 'fetch').mockImplementation((async (
+		input: any,
+		init?: RequestInit,
+	) => {
+		const url = urlOf(input);
 		if (url.includes('oauth2.googleapis.com/token')) {
-			return Response.json({
-				access_token: 'mock-provider-token',
-				token_type: 'Bearer',
-			});
-		}
-		if (url.includes('/oauth2/v3/userinfo')) {
-			return Response.json({
+			const nonce = new URLSearchParams(String(init?.body)).get('code');
+			const now = Math.floor(Date.now() / 1000);
+			const idToken = await new jose.SignJWT({
+				iss: 'https://accounts.google.com',
+				aud: config.google.client.id,
 				sub: profile.sub ?? 'google-sub-1',
 				email: profile.email,
 				email_verified: profile.email_verified ?? true,
 				name: profile.name ?? 'Google User',
-				picture: 'https://example.com/avatar.png',
-			});
+				nonce,
+				iat: now,
+				exp: overrides.expiresAt ?? now + 300,
+				...overrides.claims,
+			})
+				.setProtectedHeader({ alg: 'RS256', kid: googleJWK.kid })
+				.sign(overrides.key ?? googleKey.privateKey);
+			return Response.json({ id_token: idToken });
+		}
+		if (url.includes('/oauth2/v3/certs')) {
+			return Response.json({ keys: [googleJWK] });
 		}
 		throw new Error(`unexpected fetch(${url}) in test`);
 	}) as typeof fetch);
 }
 
-export const stateFromUrl = (url: string | null) =>
-	new URL(url ?? '').searchParams.get('state') ?? '';
+/** A Google-OAuth fetch stub whose token endpoint fails. */
+export function mockGoogleOAuthFailure() {
+	return spyOn(globalThis, 'fetch').mockImplementation(
+		(async () =>
+			new Response('nope', { status: 500 })) as unknown as typeof fetch,
+	);
+}
 
-/** The `name=value` pair of the OAuth state cookie a /start response set. */
-export const stateCookie = (res: Response): string =>
-	res.headers
-		.getSetCookie()
-		.map((c) => c.split(';')[0])
-		.find((c) => c.startsWith('aham_oauth_state=')) ?? '';
-
-/** The `name=value` pair of the exchange cookie a callback response set. */
-export const exchangeCookie = (res: Response): string =>
-	res.headers
-		.getSetCookie()
-		.map((c) => c.split(';')[0])
-		.find((c) => c.startsWith('aham_oauth_exchange=') && !c.endsWith('=')) ??
-	'';
-
-/**
- * POST /api/oauth/exchange the way the client does: with the browser's
- * cookies (`cookie`, the `aham_oauth_exchange` pair; omit to send none).
- */
-export function exchange(app: App, code: string | null, cookie?: string) {
+/** POST /api/oauth/exchange the way a client does: code plus its verifier. */
+export function exchange(app: App, code: string | null, verifier: string) {
 	return call(app, 'POST', '/api/oauth/exchange', {
-		body: { code },
-		headers: cookie ? { cookie } : {},
+		body: { code, code_verifier: verifier },
 	});
 }
 
-/** GET /start; returns the provider URL, its state and the state cookie. */
-export async function oauthStart(app: App, provider = 'google', query = '') {
+/** GET /start as a client: makes a PKCE pair and returns what it needs later. */
+export async function oauthStart(
+	app: App,
+	opts: { provider?: string; redirect?: string } = {},
+) {
+	const client = utils$token.pkce();
+	const query = new URLSearchParams({ code_challenge: client.challenge });
+	if (opts.redirect) query.set('redirect', opts.redirect);
 	const res = await app.handle(
-		new Request(`http://localhost/api/oauth/${provider}/start${query}`),
+		new Request(
+			`http://localhost/api/oauth/${opts.provider ?? 'google'}/start?${query}`,
+		),
 	);
-	const { data } = (await res.json()) as { data: { redirect: string } };
+	const body = (await res.json()) as { data?: { redirect: string } };
+	const url = new URL(body.data?.redirect ?? 'http://no-redirect');
 	return {
 		res,
-		url: data.redirect,
-		state: stateFromUrl(data.redirect),
-		cookie: stateCookie(res),
+		url: url.href,
+		state: url.searchParams.get('state') ?? '',
+		nonce: url.searchParams.get('nonce') ?? '',
+		verifier: client.verifier,
 	};
 }
 
-/** GET /callback with the given query string and (state) cookie. */
-export function oauthCallback(
-	app: App,
-	query: string,
-	opts: { provider?: string; cookie?: string } = {},
-) {
-	const headers: Record<string, string> = {};
-	if (opts.cookie) headers.cookie = opts.cookie;
+/** GET /callback with the given query string. */
+export function oauthCallback(app: App, query: string, provider = 'google') {
 	return app.handle(
-		new Request(
-			`http://localhost/api/oauth/${opts.provider ?? 'google'}/callback?${query}`,
-			{ headers },
-		),
+		new Request(`http://localhost/api/oauth/${provider}/callback?${query}`),
 	);
 }
 
@@ -266,38 +290,23 @@ export function oauthCallback(
  */
 export async function oauthFlow(
 	app: App,
-	profile: {
-		sub?: string;
-		email: string;
-		email_verified?: boolean;
-		name?: string;
-	},
-	opts: {
-		provider?: string;
-		failAt?: 'token' | 'userinfo';
-		/** Send this cookie at the callback instead of the one /start set. */
-		cookie?: string;
-	} = {},
+	profile: GoogleProfile,
+	opts: { failToken?: boolean; idToken?: IdTokenOverrides } = {},
 ) {
-	const provider = opts.provider ?? 'google';
-	const spy = opts.failAt
-		? mockGoogleOAuthFailure(opts.failAt)
-		: mockGoogleOAuth(profile);
+	const spy = opts.failToken
+		? mockGoogleOAuthFailure()
+		: mockGoogleOAuth(profile, opts.idToken);
 	try {
-		const start = await oauthStart(app, provider);
-		const state = start.state;
-		const cb = await oauthCallback(app, `code=fake&state=${state}`, {
-			provider,
-			cookie: opts.cookie ?? start.cookie,
-		});
+		const start = await oauthStart(app);
+		const cb = await oauthCallback(
+			app,
+			`code=${start.nonce}&state=${start.state}`,
+		);
 		const loc = new URL(cb.headers.get('location') ?? 'http://placeholder');
 		return {
 			status: cb.status,
-			state,
-			cookie: start.cookie,
-			/** The exchange cookie the callback set (send it to /exchange). */
-			exchangeCookie: exchangeCookie(cb),
-			setCookie: cb.headers.getSetCookie(),
+			state: start.state,
+			verifier: start.verifier,
 			location: cb.headers.get('location'),
 			code: loc.searchParams.get('code'),
 			error: loc.searchParams.get('error'),
@@ -305,27 +314,6 @@ export async function oauthFlow(
 	} finally {
 		spy.mockRestore();
 	}
-}
-
-/** A Google-OAuth fetch stub that fails at the token or userinfo step. */
-export function mockGoogleOAuthFailure(failAt: 'token' | 'userinfo') {
-	return spyOn(globalThis, 'fetch').mockImplementation((async (input: any) => {
-		const url: string =
-			typeof input === 'string'
-				? input
-				: input instanceof URL
-					? input.href
-					: input.url;
-
-		if (url.includes('oauth2.googleapis.com/token')) {
-			if (failAt === 'token') return new Response('nope', { status: 500 });
-			return Response.json({ access_token: 'mock-provider-token' });
-		}
-		if (url.includes('/oauth2/v3/userinfo')) {
-			return new Response('nope', { status: 500 });
-		}
-		throw new Error(`unexpected fetch(${url}) in test`);
-	}) as typeof fetch);
 }
 
 // --- direct-DB helpers (for cases that can't be produced through the API) ---

@@ -12,10 +12,15 @@ import {
 import { enum$error } from '@enums/errors.enum';
 import { eq, like, lte } from '@rniverse/connectors/drizzle';
 import { service$cache } from '@services/cache.service';
+import { oauth$base } from '@services/oauth/base.service';
+import { service$session } from '@services/session.service';
+import { utils$token } from '@utils/token.util';
 import {
 	call,
 	exchange,
+	forgedKey,
 	getApp,
+	holdRefreshToken,
 	insertUser,
 	jwtSub,
 	mockGoogleOAuth,
@@ -24,24 +29,21 @@ import {
 	oauthStart,
 	requestPasswordReset,
 	signup,
-	stateFromUrl,
 	uniqueEmail,
 } from '../utils';
 
 describe('GET /api/oauth/:provider/start', () => {
 	it('returns a google auth url with the expected query params', async () => {
 		const app = await getApp();
-		const res = await app.handle(
-			new Request('http://localhost/api/oauth/google/start'),
-		);
-		expect(res.status).toBe(200);
+		const start = await oauthStart(app);
+		expect(start.res.status).toBe(200);
 
-		const { data } = (await res.json()) as { data: { redirect: string } };
-		const url = new URL(data.redirect);
+		const url = new URL(start.url);
 		expect(url.origin).toBe('https://accounts.google.com');
 		expect(url.searchParams.get('response_type')).toBe('code');
 		expect(url.searchParams.get('scope')).toContain('email');
-		expect(stateFromUrl(url.href).length).toBeGreaterThan(0);
+		expect(start.state.length).toBeGreaterThan(0);
+		expect(start.nonce.length).toBeGreaterThan(0);
 	});
 
 	it('callback redirects to the custom ?redirect= url when provided', async () => {
@@ -51,14 +53,11 @@ describe('GET /api/oauth/:provider/start', () => {
 		const custom = `${new URL(config.url.client).origin}/after-sign-in`;
 		const spy = mockGoogleOAuth({ email });
 		try {
-			const start = await oauthStart(
+			const start = await oauthStart(app, { redirect: custom });
+			const cb = await oauthCallback(
 				app,
-				'google',
-				`?redirect=${encodeURIComponent(custom)}`,
+				`code=${start.nonce}&state=${start.state}`,
 			);
-			const cb = await oauthCallback(app, `code=fake&state=${start.state}`, {
-				cookie: start.cookie,
-			});
 			const loc = new URL(cb.headers.get('location') ?? '');
 			expect(`${loc.origin}${loc.pathname}`).toBe(custom);
 			expect(loc.searchParams.get('code')).toBeTruthy();
@@ -69,10 +68,8 @@ describe('GET /api/oauth/:provider/start', () => {
 
 	it('404 for an unknown provider', async () => {
 		const app = await getApp();
-		const res = await app.handle(
-			new Request('http://localhost/api/oauth/github/start'),
-		);
-		expect(res.status).toBe(404);
+		const start = await oauthStart(app, { provider: 'github' });
+		expect(start.res.status).toBe(404);
 	});
 });
 
@@ -87,7 +84,7 @@ describe('oauth callback — new user', () => {
 		expect(flow.status).toBe(302);
 		expect(flow.code).toBeTruthy();
 
-		const ex = await exchange(app, flow.code, flow.exchangeCookie);
+		const ex = await exchange(app, flow.code, flow.verifier);
 		expect(ex.status).toBe(200);
 		expect(typeof ex.body.data.accessToken).toBe('string');
 		expect(typeof ex.body.data.refreshToken).toBe('string');
@@ -139,9 +136,10 @@ describe('oauth callback — new user', () => {
 describe('oauth start — redirect allowlist', () => {
 	it('refuses a redirect to another origin (it would receive the exchange code)', async () => {
 		const app = await getApp();
+		const { challenge } = utils$token.pkce();
 		const res = await app.handle(
 			new Request(
-				`http://localhost/api/oauth/google/start?redirect=${encodeURIComponent('https://evil.example/steal')}`,
+				`http://localhost/api/oauth/google/start?code_challenge=${challenge}&redirect=${encodeURIComponent('https://evil.example/steal')}`,
 			),
 		);
 		const body = (await res.json()) as { ok: boolean; error: { code: string } };
@@ -219,16 +217,13 @@ describe('oauth callback — failures', () => {
 	it('a state is single-use', async () => {
 		const app = await getApp();
 		// a full successful flow consumes the state...
-		const { state, cookie, error } = await oauthFlow(app, {
+		const { state, error } = await oauthFlow(app, {
 			email: uniqueEmail('gg'),
 		});
 		expect(error).toBeNull();
 
-		// ...replaying it, even with its cookie, now fails the state check
-		// (before any provider call)
-		const replay = await oauthCallback(app, `code=fake&state=${state}`, {
-			cookie,
-		});
+		// ...replaying it now fails the state check (before any provider call)
+		const replay = await oauthCallback(app, `code=fake&state=${state}`);
 		expect(
 			new URL(replay.headers.get('location') ?? '').searchParams.get('error'),
 		).toBe('OAUTH_STATE_MISMATCH');
@@ -239,21 +234,10 @@ describe('oauth callback — failures', () => {
 		const { status, error } = await oauthFlow(
 			app,
 			{ email: uniqueEmail('gg') },
-			{ failAt: 'token' },
+			{ failToken: true },
 		);
 		expect(status).toBe(302);
 		expect(error).toBe('OAUTH_TOKEN_EXCHANGE_FAILED');
-	});
-
-	it('redirects with ?error=OAUTH_PROFILE_FETCH_FAILED when userinfo fails', async () => {
-		const app = await getApp();
-		const { status, error } = await oauthFlow(
-			app,
-			{ email: uniqueEmail('gg') },
-			{ failAt: 'userinfo' },
-		);
-		expect(status).toBe(302);
-		expect(error).toBe('OAUTH_PROFILE_FETCH_FAILED');
 	});
 
 	it('redirects with ?error=OAUTH_PROVIDER_UNKNOWN for an unknown provider', async () => {
@@ -285,7 +269,7 @@ describe('POST /api/oauth/exchange', () => {
 	it('401 for an unknown code', async () => {
 		const app = await getApp();
 		const { status } = await call(app, 'POST', '/api/oauth/exchange', {
-			body: { code: 'never-issued' },
+			body: { code: 'never-issued', code_verifier: 'v'.repeat(43) },
 		});
 		expect(status).toBe(401);
 	});
@@ -293,9 +277,9 @@ describe('POST /api/oauth/exchange', () => {
 	it('the one-time code cannot be exchanged twice', async () => {
 		const app = await getApp();
 		const flow = await oauthFlow(app, { email: uniqueEmail('gg') });
-		const first = await exchange(app, flow.code, flow.exchangeCookie);
+		const first = await exchange(app, flow.code, flow.verifier);
 		expect(first.status).toBe(200);
-		const second = await exchange(app, flow.code, flow.exchangeCookie);
+		const second = await exchange(app, flow.code, flow.verifier);
 		expect(second.status).toBe(401);
 	});
 
@@ -310,11 +294,9 @@ describe('POST /api/oauth/exchange', () => {
 
 // --- review/hardening regressions ----------------------------------------
 
-/** Exchange a flow's code from the browser that ran it (with its cookie). */
-const exchangeFor = async (flow: {
-	code: string | null;
-	exchangeCookie: string;
-}) => exchange(await getApp(), flow.code, flow.exchangeCookie);
+/** Exchange a flow's code as the client that started it. */
+const exchangeFor = async (flow: { code: string | null; verifier: string }) =>
+	exchange(await getApp(), flow.code, flow.verifier);
 
 describe('oauth callback — the provider account id decides who signs in', () => {
 	it('a linked account whose provider email now names someone else signs in as its own user, never the other one', async () => {
@@ -431,9 +413,7 @@ describe('oauth callback — the provider account id decides who signs in', () =
 			const [a, b] = await Promise.all([oauthStart(app), oauthStart(app)]);
 			const results = await Promise.all(
 				[a, b].map((s) =>
-					oauthCallback(app, `code=fake&state=${s.state}`, {
-						cookie: s.cookie,
-					}),
+					oauthCallback(app, `code=${s.nonce}&state=${s.state}`),
 				),
 			);
 			for (const res of results) {
@@ -477,53 +457,6 @@ describe('oauth callback — the provider account id decides who signs in', () =
 	});
 });
 
-describe('oauth state — bound to the browser (login CSRF)', () => {
-	it('/start sets an HttpOnly, SameSite=Lax state cookie scoped to /api/oauth', async () => {
-		const app = await getApp();
-		const { res, state, cookie } = await oauthStart(app);
-		expect(cookie).toBe(`aham_oauth_state=${state}`);
-		const header = res.headers.getSetCookie()[0] ?? '';
-		expect(header).toMatch(/HttpOnly/i);
-		expect(header).toMatch(/SameSite=Lax/i);
-		expect(header).toMatch(/Path=\/api\/oauth/);
-		expect(header).toMatch(/Max-Age=600/);
-	});
-
-	it('a callback without the state cookie is refused, even with a valid state', async () => {
-		const app = await getApp();
-		const r = await oauthFlow(
-			app,
-			{ email: uniqueEmail('csrf') },
-			{ cookie: 'unrelated=1' },
-		);
-		expect(r.error).toBe('OAUTH_STATE_MISMATCH');
-		expect(r.code).toBeNull();
-	});
-
-	it("a callback carrying another browser's state is refused (the attacker's state, the victim's cookie)", async () => {
-		const app = await getApp();
-		const victim = await oauthStart(app);
-		const r = await oauthFlow(
-			app,
-			{ email: uniqueEmail('csrf') },
-			{ cookie: victim.cookie },
-		);
-		expect(r.error).toBe('OAUTH_STATE_MISMATCH');
-	});
-
-	it('the callback clears the state cookie', async () => {
-		const app = await getApp();
-		const r = await oauthFlow(app, { email: uniqueEmail('clr') });
-		expect(r.error).toBeNull();
-		const cleared = r.setCookie.find((c) => c.startsWith('aham_oauth_state='));
-		expect(cleared).toBeDefined();
-		expect(cleared).toMatch(/Max-Age=0|Expires=Thu, 01 Jan 1970/i);
-		// the path it was set with, or the browser keeps the old cookie
-		expect(cleared).toMatch(/Path=\/api\/oauth(;|$)/);
-		expect(cleared).not.toMatch(/Path=\/(;|$)/);
-	});
-});
-
 describe('oauth PKCE (S256)', () => {
 	it('sends an S256 challenge at /start and the matching verifier to the token endpoint', async () => {
 		const app = await getApp();
@@ -535,9 +468,7 @@ describe('oauth PKCE (S256)', () => {
 			expect(url.searchParams.get('code_challenge_method')).toBe('S256');
 			expect(challenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
-			await oauthCallback(app, `code=fake&state=${start.state}`, {
-				cookie: start.cookie,
-			});
+			await oauthCallback(app, `code=${start.nonce}&state=${start.state}`);
 			const tokenCall = spy.mock.calls.find((c) =>
 				String(c[0]).includes('oauth2.googleapis.com/token'),
 			);
@@ -556,31 +487,39 @@ describe('oauth PKCE (S256)', () => {
 });
 
 describe('oauth callback — provider error', () => {
-	it('?error=access_denied (user cancelled) redirects to the client with an error', async () => {
+	const errorOf = (res: Response) =>
+		new URL(res.headers.get('location') ?? '').searchParams.get('error');
+
+	it('?error=access_denied (user cancelled) → OAUTH_CANCELLED', async () => {
 		const app = await getApp();
 		const start = await oauthStart(app);
 		const res = await oauthCallback(
 			app,
 			`error=access_denied&state=${start.state}`,
-			{ cookie: start.cookie },
 		);
 		expect(res.status).toBe(302);
 		const loc = new URL(res.headers.get('location') ?? '');
-		expect(`${loc.origin}`).toBe(new URL(config.url.client).origin);
-		expect(loc.searchParams.get('error')).toBe('OAUTH_PROVIDER_ERROR');
+		expect(loc.origin).toBe(new URL(config.url.client).origin);
+		expect(errorOf(res)).toBe('OAUTH_CANCELLED');
 		expect(loc.searchParams.get('code')).toBeNull();
+	});
+
+	it('any other provider error → OAUTH_PROVIDER_ERROR', async () => {
+		const app = await getApp();
+		const start = await oauthStart(app);
+		const res = await oauthCallback(
+			app,
+			`error=server_error&state=${start.state}`,
+		);
+		expect(errorOf(res)).toBe('OAUTH_PROVIDER_ERROR');
 	});
 
 	it('a callback with a valid state but no code redirects with an error', async () => {
 		const app = await getApp();
 		const start = await oauthStart(app);
-		const res = await oauthCallback(app, `state=${start.state}`, {
-			cookie: start.cookie,
-		});
+		const res = await oauthCallback(app, `state=${start.state}`);
 		expect(res.status).toBe(302);
-		expect(
-			new URL(res.headers.get('location') ?? '').searchParams.get('error'),
-		).toBe('OAUTH_PROVIDER_ERROR');
+		expect(errorOf(res)).toBe('OAUTH_PROVIDER_ERROR');
 	});
 });
 
@@ -604,7 +543,7 @@ describe('oauth exchange code — no stored tokens', () => {
 			.from(refresh_tokens)
 			.where(eq(refresh_tokens.user_id, stored.userId));
 		expect(before).toHaveLength(0);
-		const ex = await exchange(app, r.code, r.exchangeCookie);
+		const ex = await exchange(app, r.code, r.verifier);
 		expect(ex.status).toBe(200);
 		const after = await pg()
 			.select()
@@ -620,7 +559,7 @@ describe('oauth exchange code — no stored tokens', () => {
 			.update(cache_entries)
 			.set({ expires_at: new Date(Date.now() - 1_000) })
 			.where(like(cache_entries.key, 'oauth:exchange:%'));
-		const ex = await exchange(app, r.code, r.exchangeCookie);
+		const ex = await exchange(app, r.code, r.verifier);
 		expect(ex.status).toBe(401);
 	});
 
@@ -643,77 +582,51 @@ describe('oauth exchange code — no stored tokens', () => {
 	});
 });
 
-describe('oauth exchange code — bound to the browser (login CSRF)', () => {
-	it('the callback sets an HttpOnly, SameSite=Lax exchange cookie scoped to /api/oauth/exchange', async () => {
-		const app = await getApp();
-		const r = await oauthFlow(app, { email: uniqueEmail('xck') });
-		expect(r.exchangeCookie).toMatch(/^aham_oauth_exchange=.+/);
-		const header =
-			r.setCookie.find((c) => c.startsWith(`${r.exchangeCookie};`)) ?? '';
-		expect(header).toMatch(/HttpOnly/i);
-		expect(header).toMatch(/SameSite=Lax/i);
-		expect(header).toMatch(/Path=\/api\/oauth\/exchange(;|$)/);
-		expect(header).toMatch(/Max-Age=60(;|$)/);
-		// AUTH_SERVICE_URL is http in tests
-		expect(header).not.toMatch(/Secure/i);
-	});
+describe('oauth client PKCE — the code belongs to who started the flow', () => {
+	const startURL = (query: string) =>
+		`http://localhost/api/oauth/google/start?${query}`;
 
-	it("a code from the attacker's own sign-in can't be redeemed in the victim's browser (no cookie)", async () => {
+	for (const [label, query] of [
+		['no code_challenge', ''],
+		[
+			'method=plain',
+			`code_challenge=${'a'.repeat(43)}&code_challenge_method=plain`,
+		],
+		['a short challenge', 'code_challenge=abc'],
+	]) {
+		it(`start: 422 for ${label}`, async () => {
+			const app = await getApp();
+			const res = await app.handle(new Request(startURL(query)));
+			expect(res.status).toBe(422);
+		});
+	}
+
+	it("a code from the attacker's sign-in can't be redeemed by a victim's verifier, and stays usable", async () => {
 		const app = await getApp();
 		const attacker = await oauthFlow(app, {
 			sub: 'S-csrf-att',
 			email: uniqueEmail('att'),
 		});
-		// the victim's browser lands on CLIENT_URL?code=<attacker code>
-		const victim = await exchange(app, attacker.code);
-		expect(victim.status).toBe(401);
-		expect(victim.body.data).toBeUndefined();
-		// …and the refusal doesn't burn the code for the browser it belongs to
-		const own = await exchange(app, attacker.code, attacker.exchangeCookie);
-		expect(own.status).toBe(200);
+		const victim = await oauthStart(app);
+		const refused = await exchange(app, attacker.code, victim.verifier);
+		expect(refused.status).toBe(401);
+		expect(refused.body.data).toBeUndefined();
+		expect((await exchangeFor(attacker)).status).toBe(200);
 	});
 
-	it("a code is refused with another browser's exchange cookie", async () => {
+	it('exchange needs no cookie and sets none', async () => {
 		const app = await getApp();
-		const attacker = await oauthFlow(app, { email: uniqueEmail('att') });
-		const victim = await oauthFlow(app, { email: uniqueEmail('vic') });
-		const r = await exchange(app, attacker.code, victim.exchangeCookie);
-		expect(r.status).toBe(401);
-		// the victim's own code still works with the victim's cookie
-		expect((await exchangeFor(victim)).status).toBe(200);
-	});
-
-	it('/exchange clears the exchange cookie with the path it was set with', async () => {
-		const app = await getApp();
-		const r = await oauthFlow(app, { email: uniqueEmail('xclr') });
-		const ex = await exchangeFor(r);
+		const flow = await oauthFlow(app, { email: uniqueEmail('nocookie') });
+		const ex = await exchangeFor(flow);
 		expect(ex.status).toBe(200);
-		const cleared = ex.res.headers
-			.getSetCookie()
-			.find((c) => c.startsWith('aham_oauth_exchange='));
-		expect(cleared).toMatch(/^aham_oauth_exchange=;/);
-		expect(cleared).toMatch(/Max-Age=0/);
-		expect(cleared).toMatch(/Path=\/api\/oauth\/exchange(;|$)/);
+		expect(ex.res.headers.getSetCookie()).toEqual([]);
 	});
 
-	it('both cookies are Secure when AUTH_SERVICE_URL is https', async () => {
+	it('422 without code_verifier, or with a short one', async () => {
 		const app = await getApp();
-		const previous = process.env.AUTH_SERVICE_URL;
-		process.env.AUTH_SERVICE_URL = 'https://auth.example.com';
-		const spy = mockGoogleOAuth({ email: uniqueEmail('sec') });
-		try {
-			const start = await oauthStart(app);
-			expect(start.res.headers.getSetCookie()[0]).toMatch(/;\s*Secure/i);
-			const cb = await oauthCallback(app, `code=x&state=${start.state}`, {
-				cookie: start.cookie,
-			});
-			const set = cb.headers.getSetCookie();
-			expect(set.length).toBe(2);
-			for (const c of set) expect(c).toMatch(/;\s*Secure/i);
-		} finally {
-			spy.mockRestore();
-			if (previous === undefined) delete process.env.AUTH_SERVICE_URL;
-			else process.env.AUTH_SERVICE_URL = previous;
+		for (const body of [{ code: 'x' }, { code: 'x', code_verifier: 'short' }]) {
+			const r = await call(app, 'POST', '/api/oauth/exchange', { body });
+			expect(r.status).toBe(422);
 		}
 	});
 
@@ -756,5 +669,205 @@ describe('cache sweep failure', () => {
 		} finally {
 			spy.mockRestore();
 		}
+	});
+});
+
+describe('oauth exchange code — reuse revokes what it issued', () => {
+	const refresh = async (refreshToken: string) =>
+		call(await getApp(), 'POST', '/api/session/refresh', {
+			body: { refreshToken },
+		});
+
+	it('a replay kills the session, even after it rotated', async () => {
+		const app = await getApp();
+		const flow = await oauthFlow(app, { email: uniqueEmail('replay') });
+		const first = await exchangeFor(flow);
+		const rotated = await refresh(first.body.data.refreshToken);
+		expect(rotated.status).toBe(200);
+
+		expect((await exchangeFor(flow)).status).toBe(401);
+
+		expect((await refresh(rotated.body.data.refreshToken)).status).toBe(401);
+		const strict = await call(app, 'POST', '/api/user/change/username', {
+			token: rotated.body.data.accessToken,
+			body: { username: 'after_replay' },
+		});
+		expect(strict.status).toBe(401);
+	});
+
+	it('a replay without the verifier signs nobody out', async () => {
+		const app = await getApp();
+		const flow = await oauthFlow(app, { email: uniqueEmail('leak') });
+		const first = await exchangeFor(flow);
+		const leaked = await exchange(app, flow.code, utils$token.pkce().verifier);
+		expect(leaked.status).toBe(401);
+		expect((await refresh(first.body.data.refreshToken)).status).toBe(200);
+	});
+
+	it('two exchanges at once: one session is issued, then revoked', async () => {
+		const app = await getApp();
+		const flow = await oauthFlow(app, { email: uniqueEmail('race') });
+		const results = await Promise.all([exchangeFor(flow), exchangeFor(flow)]);
+		expect(results.map((r) => r.status).sort()).toEqual([200, 401]);
+		const winner = results.find((r) => r.status === 200);
+		expect((await refresh(winner?.body.data.refreshToken)).status).toBe(401);
+	});
+});
+
+describe('oauth id_token verification', () => {
+	const now = () => Math.floor(Date.now() / 1000);
+	const cases: [string, () => Parameters<typeof oauthFlow>[2]][] = [
+		[
+			'signed by another key',
+			() => ({ idToken: { key: forgedKey.privateKey } }),
+		],
+		[
+			'wrong issuer',
+			() => ({ idToken: { claims: { iss: 'https://evil.example' } } }),
+		],
+		[
+			'wrong audience',
+			() => ({ idToken: { claims: { aud: 'other-client' } } }),
+		],
+		['expired', () => ({ idToken: { expiresAt: now() - 120 } })],
+		['wrong nonce', () => ({ idToken: { claims: { nonce: 'replayed' } } })],
+		['no nonce', () => ({ idToken: { claims: { nonce: undefined } } })],
+		['empty sub', () => ({ idToken: { claims: { sub: '' } } })],
+		[
+			'for another authorized party',
+			() => ({ idToken: { claims: { azp: 'other-client' } } }),
+		],
+	];
+
+	for (const [label, opts] of cases) {
+		it(`refuses a token that is ${label}, writing nothing`, async () => {
+			const app = await getApp();
+			const email = uniqueEmail('idt');
+			const flow = await oauthFlow(app, { email }, opts());
+			expect(flow.error).toBe('OAUTH_ID_TOKEN_INVALID');
+			expect(flow.code).toBeNull();
+			const rows = await pg()
+				.select()
+				.from(users)
+				.where(eq(users.email, email));
+			expect(rows).toHaveLength(0);
+		});
+	}
+
+	it('unreachable provider keys are not reported as a bad token', async () => {
+		const provider = oauth$base.create({
+			url: {
+				authorize: 'https://idp.example/auth',
+				token: 'https://idp.example/token',
+				jwks: 'https://idp.example/certs',
+				redirect: 'http://localhost/cb',
+			},
+			issuers: ['https://idp.example'],
+			client: { id: 'id', secret: 'secret' },
+			scope: 'openid',
+			mapper: {
+				profile: () => ({
+					providerAccountId: '1',
+					email: '',
+					emailVerified: false,
+				}),
+			},
+		});
+		const header = Buffer.from('{"alg":"RS256","kid":"k"}').toString(
+			'base64url',
+		);
+		const spy = spyOn(globalThis, 'fetch').mockImplementation((async (
+			input: any,
+		) =>
+			String(input).endsWith('/token')
+				? Response.json({ id_token: `${header}.e30.c2ln` })
+				: new Response('down', { status: 500 })) as typeof fetch);
+		try {
+			await expect(
+				provider.callback({ code: 'c', verifier: 'v', nonce: 'n' }),
+			).rejects.toMatchObject({ key: 'OAUTH_TOKEN_EXCHANGE_FAILED' });
+		} finally {
+			spy.mockRestore();
+		}
+	});
+});
+
+describe('oauth exchange — races with a revoke', () => {
+	const refresh = async (refreshToken: string) =>
+		call(await getApp(), 'POST', '/api/session/refresh', {
+			body: { refreshToken },
+		});
+
+	it('a password reset during the exchange still ends that session', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const flow = await oauthFlow(app, { email: s.email });
+		const { resetToken } = await requestPasswordReset(app, s.email);
+		// start the reset while the exchange is between its check and its insert
+		let reset: ReturnType<typeof call> | undefined;
+		const real = service$session.revokedSince;
+		const spy = spyOn(service$session, 'revokedSince').mockImplementation(
+			async (...args) => {
+				const revoked = await real(...args);
+				reset = call(app, 'POST', '/api/auth/password/reset', {
+					body: { token: resetToken, password: 'newpassword123' },
+				});
+				await Bun.sleep(300);
+				return revoked;
+			},
+		);
+		try {
+			const ex = await exchangeFor(flow);
+			expect((await reset)?.status).toBe(200);
+			expect(ex.status).toBe(200);
+			expect((await refresh(ex.body.data.refreshToken)).status).toBe(401);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it('a signin with the old password cannot outlive a reset', async () => {
+		const app = await getApp();
+		const s = await signup(app);
+		const { resetToken } = await requestPasswordReset(app, s.email);
+		// land the reset after the password was verified, before the lock
+		const real = service$session.lock;
+		const spy = spyOn(service$session, 'lock').mockImplementation(
+			async (...args) => {
+				spy.mockRestore();
+				const reset = await call(app, 'POST', '/api/auth/password/reset', {
+					body: { token: resetToken, password: 'newpassword123' },
+				});
+				expect(reset.status).toBe(200);
+				return real(...args);
+			},
+		);
+		const signin = await call(app, 'POST', '/api/auth/signin', {
+			body: { email: s.email, password: s.password },
+		});
+		expect(signin.status).toBe(401);
+	});
+
+	it('a code replay during a refresh also revokes the rotated token', async () => {
+		const app = await getApp();
+		const flow = await oauthFlow(app, { email: uniqueEmail('rot') });
+		const first = await exchangeFor(flow);
+		const token = first.body.data.refreshToken;
+
+		const hold = await holdRefreshToken(token);
+		const rotating = refresh(token);
+		let replay: ReturnType<typeof exchangeFor>;
+		try {
+			await hold.waiters(1);
+			replay = exchangeFor(flow);
+			await hold.waiters(2);
+		} finally {
+			await hold.release();
+		}
+		const [rotated, replayed] = await Promise.all([rotating, replay]);
+
+		expect(rotated.status).toBe(200);
+		expect(replayed.status).toBe(401);
+		expect((await refresh(rotated.body.data.refreshToken)).status).toBe(401);
 	});
 });

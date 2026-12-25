@@ -24,7 +24,7 @@ const list = [
 	],
 	['OAUTH_STATE_MISMATCH', 'OAuth state does not match', 401],
 	['OAUTH_TOKEN_EXCHANGE_FAILED', 'OAuth token exchange failed', 502],
-	['OAUTH_PROFILE_FETCH_FAILED', 'OAuth profile fetch failed', 502],
+	['OAUTH_ID_TOKEN_INVALID', 'OAuth provider ID token is invalid', 502],
 	[
 		'OAUTH_EMAIL_UNVERIFIED',
 		'OAuth provider did not confirm a verified email',
@@ -40,6 +40,7 @@ const list = [
 		'The OAuth provider did not complete the sign-in',
 		400,
 	],
+	['OAUTH_CANCELLED', 'Sign-in was cancelled at the provider', 400],
 ] as const;
 
 const { key, messages, codes, status, spec, AppError } = createErrorEnum(list);

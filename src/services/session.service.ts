@@ -1,10 +1,9 @@
 import { config } from '@config';
 import { pg } from '@connections';
-import { refresh_tokens } from '@db/schema';
+import { refresh_tokens, users } from '@db/schema';
 import { AppError, enum$error } from '@enums/errors.enum';
 import { and, eq, gt, gte, isNull } from '@rniverse/connectors/drizzle';
 import { date } from '@rniverse/utils/datetime';
-import { duration } from '@rniverse/utils/duration';
 import { ulid } from '@rniverse/utils/id';
 import { log } from '@rniverse/utils/logger';
 import type { RequestMeta } from '@utils';
@@ -14,10 +13,7 @@ import { service$cache } from './cache.service';
 
 type SessionUser = { id: string };
 type Executor = Pick<ReturnType<typeof pg>, 'insert'>;
-
-// A stolen family is blocked for a day — comfortably longer than any
-// already-issued 15-minute access token (spec §6).
-const FAMILY_BLOCK_TTL_SECONDS = 60 * 60 * 24;
+type Tx = Parameters<Parameters<ReturnType<typeof pg>['transaction']>[0]>[0];
 
 /**
  * How long a just-rotated refresh token may be presented again without
@@ -35,16 +31,30 @@ const FAMILY_BLOCK_TTL_SECONDS = 60 * 60 * 24;
 const REUSE_GRACE_MS = 30_000;
 
 /**
- * How long a logout-everywhere is remembered for sign-ins already under
- * way: longer than an OAuth exchange code lives (60 s).
+ * A logout-everywhere is remembered this much longer than an OAuth exchange
+ * code lives, for the sign-ins already under way.
  */
-const REVOKED_MARK_TTL_SECONDS = 60 * 5;
+const REVOKED_MARK_MARGIN_SECONDS = 60 * 5;
 
 const __revokedKey = (userId: string) => `session:revoked:user:${userId}`;
 
 /** Seconds an access token stays valid, plus a minute for clock skew. */
 function __accessTokenWindowSeconds() {
-	return duration.toSeconds(config.jwt.ttl.accessToken) + 60;
+	return config.ttl.ACCESS_TOKEN + 60;
+}
+
+/**
+ * Serialize everything that issues or revokes one user's sessions, so a
+ * revoke never misses a row another transaction is still inserting. Take it
+ * first, before touching any token row, or the two can deadlock.
+ * `no key update` leaves foreign-key checks (plain inserts) unblocked.
+ */
+async function lock(userId: string, tx: Tx) {
+	await tx
+		.select({ id: users.id })
+		.from(users)
+		.where(eq(users.id, userId))
+		.for('no key update');
 }
 
 async function issue(
@@ -65,14 +75,14 @@ async function issue(
 		family_id: fid,
 		user_agent: meta.userAgent ?? null,
 		ip: meta.ip ?? null,
-		expires_at: date().add(config.jwt.ttl.refreshToken, 'day').toDate(),
+		expires_at: date().add(config.ttl.REFRESH_TOKEN, 'second').toDate(),
 		created_at: new Date(),
 	});
 
 	const accessToken = await utils$token.sign({ sub: user.id, fid });
 	// `id` is the refresh-token row PK — internal, for the rotation chain only.
 	// `tokens` is the client-facing shape.
-	return { id, tokens: { accessToken, refreshToken: rawToken } };
+	return { id, fid, tokens: { accessToken, refreshToken: rawToken } };
 }
 
 async function refresh(rawToken: string, meta: RequestMeta = {}) {
@@ -84,6 +94,14 @@ async function refresh(rawToken: string, meta: RequestMeta = {}) {
 	// lock until this commits, so when it looks it sees `replaced_by` already
 	// set and can tell a concurrent refresh from a replay.
 	const rotated = await pg().transaction(async (tx) => {
+		const [owner] = await tx
+			.select({ userId: refresh_tokens.user_id })
+			.from(refresh_tokens)
+			.where(eq(refresh_tokens.token_hash, tokenHash))
+			.limit(1);
+		if (!owner) return null;
+		await lock(owner.userId, tx);
+
 		const [claimed] = await tx
 			.update(refresh_tokens)
 			.set({ revoked_at: now })
@@ -155,8 +173,16 @@ async function __rejectRefresh(tokenHash: string, meta: RequestMeta) {
 		{ familyId: row.family_id, userId: row.user_id },
 		'session.refresh: reused revoked token — family blocked',
 	);
-	await revokeFamily(row.family_id);
-	await service$blocklist.family.add(row.family_id, FAMILY_BLOCK_TTL_SECONDS);
+	await revokeStolen(row.family_id);
+}
+
+/**
+ * Kill a family taken to be stolen (a replayed refresh token or exchange
+ * code). Blocklisted longer than any access token it already handed out.
+ */
+async function revokeStolen(familyId: string) {
+	await revokeFamily(familyId);
+	await service$blocklist.family.add(familyId, config.ttl.FAMILY_BLOCKLIST);
 }
 
 /**
@@ -204,16 +230,24 @@ async function revoke(rawToken: string) {
 }
 
 async function revokeFamily(familyId: string) {
-	const client = pg();
-	await client
-		.update(refresh_tokens)
-		.set({ revoked_at: new Date() })
-		.where(
-			and(
-				eq(refresh_tokens.family_id, familyId),
-				isNull(refresh_tokens.revoked_at),
-			),
-		);
+	await pg().transaction(async (tx) => {
+		const [owner] = await tx
+			.select({ userId: refresh_tokens.user_id })
+			.from(refresh_tokens)
+			.where(eq(refresh_tokens.family_id, familyId))
+			.limit(1);
+		if (!owner) return;
+		await lock(owner.userId, tx);
+		await tx
+			.update(refresh_tokens)
+			.set({ revoked_at: new Date() })
+			.where(
+				and(
+					eq(refresh_tokens.family_id, familyId),
+					isNull(refresh_tokens.revoked_at),
+				),
+			);
+	});
 	log.info({ familyId }, 'session.revoke: family revoked');
 }
 
@@ -225,23 +259,27 @@ async function revokeFamily(familyId: string) {
  */
 async function revokeAllForUser(userId: string) {
 	const client = pg();
-	const now = new Date();
-	await client
-		.update(refresh_tokens)
-		.set({ revoked_at: now })
-		.where(
-			and(
-				eq(refresh_tokens.user_id, userId),
-				isNull(refresh_tokens.revoked_at),
-			),
+	const now = await client.transaction(async (tx) => {
+		await lock(userId, tx);
+		const at = new Date();
+		await tx
+			.update(refresh_tokens)
+			.set({ revoked_at: at })
+			.where(
+				and(
+					eq(refresh_tokens.user_id, userId),
+					isNull(refresh_tokens.revoked_at),
+				),
+			);
+		// Sign-ins already under way (an OAuth code not yet exchanged) check this.
+		await service$cache.set(
+			__revokedKey(userId),
+			String(at.getTime()),
+			config.ttl.OAUTH_CODE + REVOKED_MARK_MARGIN_SECONDS,
+			tx,
 		);
-
-	// Sign-ins already under way (an OAuth code not yet exchanged) check this.
-	await service$cache.set(
-		__revokedKey(userId),
-		String(now.getTime()),
-		REVOKED_MARK_TTL_SECONDS,
-	);
+		return at;
+	});
 
 	const window = __accessTokenWindowSeconds();
 	const since = new Date(now.getTime() - window * 1000);
@@ -270,18 +308,20 @@ async function revokeAllForUser(userId: string) {
  * after `since` (ms). Only remembered for a few minutes: meant for a
  * sign-in that started before the revoke and finishes after it.
  */
-async function revokedSince(userId: string, since: number) {
-	const mark = await service$cache.get(__revokedKey(userId));
+async function revokedSince(userId: string, since: number, tx?: Tx) {
+	const mark = await service$cache.get(__revokedKey(userId), tx);
 	return mark !== null && Number(mark) >= since;
 }
 
 export const service$session = {
 	issue,
+	lock,
 	refresh,
 	revokedSince,
 	revoke: {
 		token: revoke,
 		family: revokeFamily,
+		stolen: revokeStolen,
 		user: revokeAllForUser,
 	},
 };

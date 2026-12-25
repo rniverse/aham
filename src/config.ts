@@ -1,7 +1,6 @@
 import { duration } from '@rniverse/utils/duration';
 import { environment as env } from '@rniverse/utils/env';
 import { boundedParseInt } from '@rniverse/utils/generic';
-import { log } from '@rniverse/utils/logger';
 
 /** Both spellings are in use; either one means production. */
 const PRODUCTION = new Set(['production', 'prod']);
@@ -32,6 +31,29 @@ function __list(name: string, fallback: string): string[] {
 		.split(',')
 		.map((s) => s.trim())
 		.filter(Boolean);
+}
+
+const DAY = 24 * 60 * 60;
+
+/** Old env names and what replaced them: a set one fails boot, never ignored. */
+const RENAMED_ENV = [
+	['INVITE_TOKEN_TTL', 'INVITE_TTL (same format, e.g. 1d)'],
+	['REFRESH_TOKEN_TTL_DAYS', 'REFRESH_TOKEN_TTL (now with a unit, e.g. 30d)'],
+] as const;
+
+/** `<name>` as a compact duration, in seconds, refused outside the bounds. */
+function __ttl(
+	name: string,
+	fallback: string,
+	bounds: { min?: number; max?: number } = {},
+): number {
+	const seconds = duration.toSeconds(env.get(name, fallback));
+	const { min = 1, max = Number.POSITIVE_INFINITY } = bounds;
+	if (seconds < min)
+		throw new Error(`${name}: ${seconds}s, must be >= ${min}s`);
+	if (seconds > max)
+		throw new Error(`${name}: ${seconds}s, must be <= ${max}s`);
+	return seconds;
 }
 
 export const config = Object.freeze({
@@ -91,11 +113,9 @@ export const config = Object.freeze({
 
 	cors: {
 		/**
-		 * Origins allowed to call with credentials (the OAuth cookies need
-		 * them). Production must name its list, and `*` is refused there (see
-		 * `validateConfig`): with `*` CORS can't allow credentials, so every
-		 * sign-in would fail. Outside production the default is CLIENT_URL's
-		 * origin, so the documented client flow works out of the box.
+		 * Browser origins allowed to call aham. Production must name its list;
+		 * `*` is refused there (see `validateConfig`). Outside production the
+		 * default is CLIENT_URL's origin.
 		 */
 		get origins() {
 			if (__isProduction())
@@ -114,18 +134,6 @@ export const config = Object.freeze({
 			},
 			get id() {
 				return env.get('JWT_KEY_ID', 'auth-key-1');
-			},
-		},
-		ttl: {
-			get accessToken() {
-				return env.get('ACCESS_TOKEN_TTL', '15m');
-			},
-			get refreshToken() {
-				return boundedParseInt(process.env.REFRESH_TOKEN_TTL_DAYS, {
-					min: 1,
-					max: 90,
-					fallback: 30,
-				});
 			},
 		},
 	},
@@ -155,7 +163,7 @@ export const config = Object.freeze({
 				new URL(config.url.client).origin,
 			);
 		},
-		/** Per-call timeout for the provider's token and profile endpoints. */
+		/** Per-call timeout for the provider's token and key endpoints. */
 		get timeoutMs() {
 			return boundedParseInt(process.env.OAUTH_TIMEOUT_MS, {
 				min: 1_000,
@@ -165,10 +173,42 @@ export const config = Object.freeze({
 		},
 	},
 
-	invite: {
-		// seconds — parsed from a compact duration string (default 1 day)
-		get ttl() {
-			return duration.toSeconds(env.get('INVITE_TOKEN_TTL', '1d'));
+	// Every lifetime, in seconds, from a compact duration (`<integer><unit>`,
+	// unit s m h d w y). `validateConfig` reads them all at boot.
+	ttl: {
+		get INVITE() {
+			return __ttl('INVITE_TTL', '1d', { max: 90 * DAY });
+		},
+		get PASSWORD_RESET() {
+			return __ttl('PASSWORD_RESET_TTL', '1h', { max: DAY });
+		},
+		get ACCESS_TOKEN() {
+			return __ttl('ACCESS_TOKEN_TTL', '15m', { max: DAY / 2 });
+		},
+		get REFRESH_TOKEN() {
+			return __ttl('REFRESH_TOKEN_TTL', '30d', { min: DAY, max: 90 * DAY });
+		},
+		// a blocked family must stay blocked until its last access token expires
+		get FAMILY_BLOCKLIST() {
+			return __ttl('FAMILY_BLOCKLIST_TTL', '1d', {
+				min: config.ttl.ACCESS_TOKEN + 60,
+				max: 90 * DAY,
+			});
+		},
+		// time the user has to finish signing in at the provider
+		get OAUTH_STATE() {
+			return __ttl('OAUTH_STATE_TTL', '10m', { min: 60, max: 30 * 60 });
+		},
+		// time the client has to redeem the one-time code (RFC 6749 4.1.2)
+		get OAUTH_CODE() {
+			return __ttl('OAUTH_CODE_TTL', '60s', { min: 10, max: 10 * 60 });
+		},
+		// a used-code marker must outlive the code, or reuse goes unnoticed
+		get OAUTH_CODE_USED() {
+			return __ttl('OAUTH_CODE_USED_TTL', '10m', {
+				min: config.ttl.OAUTH_CODE,
+				max: DAY,
+			});
 		},
 	},
 });
@@ -198,8 +238,16 @@ export function validateConfig(): void {
 	check(() => config.database.url);
 	check(() => config.jwt.key.private);
 	check(() => config.jwt.key.public);
-	check(() => duration.toSeconds(config.jwt.ttl.accessToken));
-	check(() => config.invite.ttl);
+	for (const [old, next] of RENAMED_ENV) {
+		check(() => {
+			if (env.get(old, '') !== '') {
+				throw new Error(`${old} was renamed to ${next}; remove ${old}`);
+			}
+		});
+	}
+	for (const name of Object.keys(config.ttl)) {
+		check(() => config.ttl[name as keyof typeof config.ttl]);
+	}
 	url('AUTH_SERVICE_URL', () => config.url.auth);
 	url('CLIENT_URL', () => config.url.client);
 	url('NOTIFY_SERVICE_URL', () => config.services.notify.url);
@@ -211,18 +259,9 @@ export function validateConfig(): void {
 	}
 
 	check(() => {
-		const origins = config.cors.origins;
-		if (!origins.includes('*')) return;
-		// `*` means no credentials (see api/index.ts), and the OAuth cookies
-		// can't ride without them: /start's cookie is never stored, and every
-		// callback fails OAUTH_STATE_MISMATCH. Fail boot instead.
-		if (config.isProduction) {
-			throw new Error(
-				'CORS_ORIGINS must list the client origins in production, not "*" (OAuth sign-in needs credentialed requests)',
-			);
-		}
-		log.warn(
-			'config: CORS_ORIGINS is "*" — credentialed calls (OAuth /start and /exchange) will fail cross-origin',
+		if (!config.isProduction || !config.cors.origins.includes('*')) return;
+		throw new Error(
+			'CORS_ORIGINS must list the client origins in production, not "*"',
 		);
 	});
 
