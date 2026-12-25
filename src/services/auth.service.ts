@@ -1,6 +1,6 @@
 import { config } from '@config';
 import { pg } from '@connections';
-import { verification_tokens } from '@db/schema';
+import { users, verification_tokens } from '@db/schema';
 import { AppError, enum$error } from '@enums/errors.enum';
 import { and, eq, gt, isNull, ne } from '@rniverse/connectors/drizzle';
 import { date } from '@rniverse/utils/datetime';
@@ -16,12 +16,9 @@ import { service$cache } from './cache.service';
 import { service$invite } from './invite.service';
 import { service$notify } from './notify.service';
 import { service$oauth } from './oauth';
+import type { Profile } from './oauth/base.service';
 import { service$session } from './session.service';
 import { service$user, uniqueViolation } from './user.service';
-
-// short-lived cache windows for the OAuth handshake (spec §8)
-const OAUTH_STATE_TTL_SECONDS = 60 * 10;
-const OAUTH_EXCHANGE_TTL_SECONDS = 60;
 
 // A random 16-byte key colliding even once is already near impossible; more
 // than this many in a row means the cache is broken, not unlucky.
@@ -122,7 +119,21 @@ async function signin(
 		throw new AppError(enum$error.key.EMAIL_NOT_VERIFIED);
 	}
 
-	const { tokens } = await service$session.issue(user, meta);
+	// A reset may have landed while the password was being verified. Issue
+	// under the user's lock, and only if that password is still the current one.
+	const tokens = await pg().transaction(async (tx) => {
+		await service$session.lock(user.id, tx);
+		const [current] = await tx
+			.select({ hash: users.hash })
+			.from(users)
+			.where(eq(users.id, user.id));
+		if (current?.hash !== user.hash) {
+			log.warn({ userId: user.id }, 'auth.signin: password changed meanwhile');
+			throw new AppError(enum$error.key.INVALID_CREDENTIALS);
+		}
+		const issued = await service$session.issue(user, meta, undefined, tx);
+		return issued.tokens;
+	});
 	log.info({ userId: user.id }, 'auth.signin: success');
 	return tokens;
 }
@@ -143,7 +154,7 @@ const password = {
 			user_id: user.id,
 			token_hash: tokenHash,
 			type: 'password_reset',
-			expires_at: date().add(1, 'hour').toDate(),
+			expires_at: date().add(config.ttl.PASSWORD_RESET, 'second').toDate(),
 			created_at: new Date(),
 		});
 
@@ -220,25 +231,29 @@ const password = {
 
 // --- oauth --------------------------------------------------------------
 
-type OAuthState = { provider: string; redirect?: string; verifier?: string };
-/**
- * What an exchange code stands for. `binding` is the SHA-256 of the value
- * the callback set as the `aham_oauth_exchange` cookie in the browser the
- * code was issued to; `at` is when (ms), so a logout-everywhere in between
- * still counts.
- */
-type OAuthTicket = {
-	userId: string;
-	binding: string;
-	at: number;
-} & RequestMeta;
-type OAuthProfile = {
-	providerAccountId: string;
-	email: string;
-	emailVerified: boolean;
-	name?: string;
+// Spec §8. Cache entries: oauth:state:{state} (provider leg),
+// oauth:exchange:{code} (client leg), oauth:exchange:used:{code} (reuse).
+type OAuthState = {
+	provider: string;
+	redirect?: string;
+	/** aham's own PKCE verifier and nonce for the provider; never leave aham. */
+	verifier: string;
+	nonce: string;
+	/** The client's PKCE challenge, checked at `exchange`. */
+	challenge: string;
 };
+/**
+ * What an exchange code stands for. `at` is when (ms), so a logout-everywhere
+ * in between still counts.
+ */
+type OAuthTicket = { userId: string; challenge: string; at: number };
+type UsedCode = { familyId: string; challenge: string };
 
+const __exchangeKey = (code: string) => `oauth:exchange:${code}`;
+const __usedKey = (code: string) => `oauth:exchange:used:${code}`;
+
+const __verifies = (verifier: string, challenge: string) =>
+	utils$token.same(utils$token.challenge(verifier), challenge);
 /** Constraint a concurrent first sign-in with the same account trips. */
 const OAUTH_ACCOUNT_UNIQUE =
 	'oauth_accounts_provider_provider_account_id_unique';
@@ -250,22 +265,12 @@ function __displayName(raw: unknown): string | null {
 	return parsed.success ? parsed.output : null;
 }
 
-/**
- * Check the callback's `state` against the browser that started the flow
- * (the `binding` cookie set at /start) and consume it. Without the cookie,
- * an attacker could feed a victim's browser a callback URL carrying the
- * attacker's own state and code, and sign the victim in as the attacker.
- */
+/** Consume the callback's `state`: it works once, for its own provider. */
 async function __claimState(
 	provider: string,
 	state: string | undefined,
-	binding: string | undefined,
 ): Promise<OAuthState> {
-	if (!state || !binding || !utils$token.same(state, binding)) {
-		log.warn({ provider }, 'auth.oauth.callback: state not bound to browser');
-		throw new AppError(enum$error.key.OAUTH_STATE_MISMATCH);
-	}
-	const cached = await service$cache.pop(`oauth:state:${state}`);
+	const cached = state ? await service$cache.pop(`oauth:state:${state}`) : null;
 	const parsed = cached ? (JSON.parse(cached) as OAuthState) : null;
 	if (!parsed || parsed.provider !== provider) {
 		log.warn({ provider }, 'auth.oauth.callback: state mismatch');
@@ -293,7 +298,7 @@ function __lostRace(error: unknown) {
  * it is verified: it either links to the account with that address or
  * creates one, in one transaction.
  */
-async function __resolveOAuthUser(provider: string, profile: OAuthProfile) {
+async function __resolveOAuthUser(provider: string, profile: Profile) {
 	const account = { provider, providerAccountId: profile.providerAccountId };
 	const email = normalizeEmail(profile.email);
 
@@ -350,43 +355,60 @@ async function __resolveOAuthUser(provider: string, profile: OAuthProfile) {
 	}
 }
 
+/**
+ * A code that is gone but was already redeemed is being replayed: revoke what
+ * it issued (RFC 9700 4.2.4). Only with the right verifier, so a code read
+ * from a URL log alone can't sign anyone out.
+ */
+async function __refuseExchange(
+	code: string,
+	verifier: string,
+): Promise<never> {
+	const raw = await service$cache.get(__usedKey(code));
+	const used = raw ? (JSON.parse(raw) as UsedCode) : null;
+	if (used && __verifies(verifier, used.challenge)) {
+		log.warn({ familyId: used.familyId }, 'auth.oauth.exchange: code reused');
+		await service$session.revoke.stolen(used.familyId);
+	}
+	throw new AppError(enum$error.key.INVALID_TOKEN);
+}
+
 const oauth = {
-	/**
-	 * Returns the provider URL and the `state`, which the route also sets as
-	 * an HttpOnly cookie: the callback only accepts a state that matches the
-	 * cookie of the browser it arrives in.
-	 */
-	start: async (provider: string, redirect?: string) => {
+	/** `challenge` is the client's PKCE challenge; returns the provider URL. */
+	start: async (
+		provider: string,
+		input: { redirect?: string; challenge: string },
+	) => {
 		const providerService = getProvider(provider);
-		const allowed = __allowedRedirect(redirect);
-		const pkce = providerService.pkce ? utils$token.pkce() : undefined;
+		const redirect = __allowedRedirect(input.redirect);
+		const pkce = utils$token.pkce();
+		const nonce = utils$token.random(16);
 		const record: OAuthState = {
 			provider,
-			redirect: allowed,
-			verifier: pkce?.verifier,
+			redirect,
+			verifier: pkce.verifier,
+			nonce,
+			challenge: input.challenge,
 		};
 		const state = await __stash(
 			'oauth:state:',
 			JSON.stringify(record),
-			OAUTH_STATE_TTL_SECONDS,
+			config.ttl.OAUTH_STATE,
 		);
-		const url = providerService.start(state, pkce?.challenge);
-		return { url, state };
+		const url = providerService.start({
+			state,
+			nonce,
+			challenge: pkce.challenge,
+		});
+		return { url };
 	},
 
 	callback: async (
 		provider: string,
-		input: {
-			code?: string;
-			state?: string;
-			error?: string;
-			/** The state cookie the browser sent along. */
-			binding?: string;
-		},
-		meta: RequestMeta = {},
+		input: { code?: string; state?: string; error?: string },
 	) => {
 		const providerService = getProvider(provider);
-		const parsed = await __claimState(provider, input.state, input.binding);
+		const parsed = await __claimState(provider, input.state);
 
 		// The user cancelled at the provider, or it failed: there is no code.
 		if (input.error || !input.code) {
@@ -394,79 +416,89 @@ const oauth = {
 				{ provider, error: input.error?.slice(0, 64) },
 				'auth.oauth.callback: provider returned no code',
 			);
+			if (input.error === 'access_denied') {
+				throw new AppError(enum$error.key.OAUTH_CANCELLED);
+			}
 			throw new AppError(enum$error.key.OAUTH_PROVIDER_ERROR);
 		}
 
-		const profile = await providerService.callback(input.code, parsed.verifier);
+		const profile = await providerService.callback({
+			code: input.code,
+			verifier: parsed.verifier,
+			nonce: parsed.nonce,
+		});
 		const user = await __resolveOAuthUser(provider, profile);
 
 		if (!user.email_verified_at)
 			throw new AppError(enum$error.key.EMAIL_NOT_VERIFIED);
 
-		// Tokens never travel in the redirect URL itself (browser history, server
-		// logs, and Referer headers would all see them), and are never stored:
-		// the short-lived, single-use code stands for the sign-in, and the
-		// session is minted only when the code is exchanged — and only by the
-		// browser holding the `binding` cookie the route sets with this
-		// response. Without that, a code from the attacker's own sign-in,
-		// handed to a victim as CLIENT_URL?code=…, signed the victim in as
-		// the attacker (login CSRF one hop after the state check).
-		const binding = utils$token.random(16);
+		// Tokens never travel in the redirect URL and are never stored: the
+		// short-lived, single-use code stands for the sign-in, and the session
+		// is minted only for the client that proves its verifier. A code from
+		// an attacker's own sign-in is useless to a victim's client.
 		const ticket: OAuthTicket = {
 			userId: user.id,
-			binding: await utils$token.digest(binding),
+			challenge: parsed.challenge,
 			at: Date.now(),
-			...meta,
 		};
 		const code = await __stash(
 			'oauth:exchange:',
 			JSON.stringify(ticket),
-			OAUTH_EXCHANGE_TTL_SECONDS,
+			config.ttl.OAUTH_CODE,
 		);
-		return { code, binding, redirect: parsed.redirect };
+		return { code, redirect: parsed.redirect };
 	},
 
 	/**
-	 * Trade a code for a session. `binding` is the exchange cookie the
-	 * browser sent; a code presented without the cookie of the browser it
-	 * was issued to is refused, and stays redeemable by that browser.
+	 * Trade a code for a session. A wrong verifier is refused and leaves the
+	 * code usable by the client it belongs to.
 	 */
-	exchange: async (code: string, binding: string | undefined) => {
-		const key = `oauth:exchange:${code}`;
-		const stored = await service$cache.get(key);
-		const expected = stored ? (JSON.parse(stored) as OAuthTicket) : null;
-		if (
-			!expected ||
-			typeof expected.binding !== 'string' ||
-			!binding ||
-			!utils$token.same(await utils$token.digest(binding), expected.binding)
-		) {
-			if (expected) log.warn('auth.oauth.exchange: code not bound to browser');
+	exchange: async (
+		input: { code: string; verifier: string },
+		meta: RequestMeta = {},
+	) => {
+		const { code, verifier } = input;
+		const stored = await service$cache.get(__exchangeKey(code));
+		if (!stored) return __refuseExchange(code, verifier);
+		const ticket = JSON.parse(stored) as OAuthTicket;
+		if (!__verifies(verifier, ticket.challenge)) {
+			log.warn('auth.oauth.exchange: PKCE verifier mismatch');
 			throw new AppError(enum$error.key.INVALID_TOKEN);
 		}
-		// `pop` deletes as it reads: a code works once, even if two requests
-		// from the right browser race past the check above.
-		const raw = await service$cache.pop(key);
-		if (!raw) throw new AppError(enum$error.key.INVALID_TOKEN);
-		const ticket = JSON.parse(raw) as OAuthTicket;
 
 		const user = await service$user.find({ id: ticket.userId });
 		if (!user?.email_verified_at)
 			throw new AppError(enum$error.key.INVALID_TOKEN);
-		// A logout-everywhere (password reset) after the callback ends this
-		// pending sign-in too, as it ends every session that existed then.
-		if (await service$session.revokedSince(user.id, ticket.at)) {
-			log.warn(
-				{ userId: user.id },
-				'auth.oauth.exchange: sessions revoked since the callback',
+		// Claim the code, mint the session and mark the code used together: a
+		// concurrent replay waits for this commit, then finds the marker.
+		const tokens = await pg().transaction(async (tx) => {
+			await service$session.lock(user.id, tx);
+			// A logout-everywhere (password reset) after the callback ends this
+			// pending sign-in too. Checked under the lock, so it can't slip by.
+			if (await service$session.revokedSince(user.id, ticket.at, tx)) {
+				log.warn(
+					{ userId: user.id },
+					'auth.oauth.exchange: sessions revoked since the callback',
+				);
+				throw new AppError(enum$error.key.INVALID_TOKEN);
+			}
+			const claimed = await service$cache.pop(__exchangeKey(code), tx);
+			if (!claimed) return null;
+			const issued = await service$session.issue(user, meta, undefined, tx);
+			const used: UsedCode = {
+				familyId: issued.fid,
+				challenge: ticket.challenge,
+			};
+			await service$cache.set(
+				__usedKey(code),
+				JSON.stringify(used),
+				config.ttl.OAUTH_CODE_USED,
+				tx,
 			);
-			throw new AppError(enum$error.key.INVALID_TOKEN);
-		}
-
-		const { tokens } = await service$session.issue(user, {
-			ip: ticket.ip,
-			userAgent: ticket.userAgent,
+			return issued.tokens;
 		});
+		if (!tokens) return __refuseExchange(code, verifier);
+
 		log.info({ userId: user.id }, 'auth.oauth.exchange: session issued');
 		return tokens;
 	},

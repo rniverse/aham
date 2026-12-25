@@ -251,8 +251,7 @@ chronologically.
   (SHA-256, not argon2 — argon2's deliberate slowness is wrong for a
   high-frequency lookup key; the token already carries enough entropy that
   a fast hash is appropriate). Default TTL 30 days
-  (`REFRESH_TOKEN_TTL_DAYS`, parsed via `boundedParseInt` with a 1–90 day
-  clamp).
+  (`REFRESH_TOKEN_TTL`, 1 to 90 days; see §12).
 - **Family (`family_id`):** assigned once per token issuance (signin,
   signup-completion), shared by every refresh-rotation descended from that
   login. Represents one continuous session lineage (effectively "one
@@ -380,7 +379,7 @@ control — there is no separate email-verification step or endpoint.
     `user_id`.
   - **Auto-issues an access + refresh pair** — the person shouldn't have
     to sign in again immediately after completing signup.
-- **Invite TTL:** `INVITE_TOKEN_TTL` (env, compact-duration string,
+- **Invite TTL:** `INVITE_TTL` (env, compact-duration string,
   default `1d`) — see §12.
 
 ### Signin & passwords
@@ -416,98 +415,103 @@ control — there is no separate email-verification step or endpoint.
 
 ## 8. OAuth
 
-- **Composable, not class-based:** a `base.service.ts` builder
-  (`oauth$base.create(config)`) supplies `start`/`exchange`/`profile`/
-  `callback` from a plain config object; a provider file supplies only its
-  URLs, client id/secret, scope, and a `mapper.profile()` function.
-  Composition was chosen explicitly over class inheritance because nothing
-  else in the codebase uses classes.
-- **Config shape:** `{ url: { authorize, token, userinfo, redirect },
-  client: { id, secret }, scope, pkce, mapper: { profile } }` — nested `url`/
-  `client` objects, `mapper.profile()` rather than a bare `mapProfile`
-  function, per explicit request.
-- **`start()` returns JSON, it doesn't redirect itself.** `GET
-  oauth/:provider/start` responds
-  `{ ok: true, data: { redirect: <provider-auth-url> } }` (the normal
-  envelope, §10) rather than issuing an HTTP 302; the caller (browser or
-  app) navigates there itself. This is a change from the original "redirect
-  to provider" decision, made so a non-browser caller gets the URL as data
-  it can act on instead of a redirect response it has to intercept.
-- **Optional post-callback redirect override:** `start` accepts an
-  `?redirect=<url>` query param. When present, it's threaded through the
-  cached CSRF state and, on a successful `callback()`, used as the base URL
-  for the final redirect (`?code=...` appended) instead of the default
-  `CLIENT_URL`. Its origin must be in `OAUTH_REDIRECT_ORIGINS` (default:
-  `CLIENT_URL`'s origin), else `start` answers 400
-  `OAUTH_REDIRECT_NOT_ALLOWED`. The error path (state mismatch, provider
-  error, token-exchange failure, etc.) always falls back to
-  `CLIENT_URL?error=...`.
-- **CSRF protection:** `start()` generates a `state` value; it's cached
-  (`oauth:state:{state}` → `{ provider, redirect, verifier }` JSON, 10-minute TTL,
-  written via a collision-checked acquire-and-retry loop — see `service$cache.acquire`)
-  before the route hands the provider URL back to the caller. `callback()`
-  looks the state up via an atomic pop (one delete-and-return call, not a
-  get followed by a separate delete), rejects with `OAUTH_STATE_MISMATCH`
-  if missing or the provider doesn't match, and — since popping already
-  removed it — the same state can never be presented twice.
-- **State bound to the browser:** `start` also sets the state as a cookie
-  (`aham_oauth_state`, HttpOnly, SameSite=Lax, `Path=/api/oauth`, 10 min,
-  Secure when `AUTH_SERVICE_URL` is https); the callback requires the cookie to
-  equal `state` and clears it. Without this, an attacker could send a
-  victim's browser to a callback URL with the attacker's own state and
-  code (login CSRF). The client must therefore call `start` with
-  credentials (`fetch(…, { credentials: 'include' })`) from an origin in
-  `CORS_ORIGINS`, and aham must be same-site with the client.
-- **PKCE (S256):** for providers with `pkce: true` (Google), `start` sends
-  a `code_challenge` and the callback sends the matching `code_verifier`,
-  kept server-side in the cached state.
-- **Provider errors:** a callback with `?error=…` (the user cancelled) or
-  without a `code` redirects to `CLIENT_URL?error=OAUTH_PROVIDER_ERROR`
-  (after consuming the state), not a 422.
-- **Who signs in:** the provider's account id (`sub`) decides first. A
-  `(provider, sub)` already in `oauth_accounts` signs in as the user it is
-  linked to, whatever email the provider reports now — so a changed
-  provider email neither creates an orphan account nor reaches anyone
-  else's. Only an identity seen for the first time looks at the email
-  (NFC + lowercased), and only if the provider confirms it is verified
-  (`profile.emailVerified`, else `OAUTH_EMAIL_UNVERIFIED`): it links to the
-  account with that address, or creates one, in one transaction. Two
-  concurrent first sign-ins: the loser retries the lookup once and signs
-  in as the winner's user.
-- **Profile fields:** `mapper.profile()` also yields a display `name`,
-  stored on `users.name` when the OAuth path creates the user — if it
-  passes the signup `name` rules; otherwise `null`.
-- **Pending invites:** when an OAuth callback creates a *new* user, any
-  `pending` invite for that email is flipped to `expired` — the account
-  now exists, so the outstanding link is dead.
-- **Tokens never appear in the callback redirect URL.** A raw access/
-  refresh pair in a URL would leak into browser history, server logs, and
-  `Referer` headers. Instead, `callback()` stores only the session
-  parameters (`{ userId, ip, userAgent, binding, at }` — never a token) behind a
-  short-lived (60s), single-use random code (`oauth:exchange:{code}`,
-  written via the same collision-checked acquire-and-retry loop as the CSRF
-  state) and redirects with only that code; a separate `POST
-  oauth/exchange` pops the code (atomic, so it can be redeemed at most
-  once) and only then issues the session. An unredeemed code therefore
-  holds nothing usable, and expired cache rows are swept (a batch of up to
-  100 on every new state or code). This addition wasn't
-  explicitly requested — it was made unilaterally as a security correction
-  while implementing the callback route, and is called out here for
-  visibility.
-- **Exchange code bound to the browser:** the callback also sets
-  `aham_oauth_exchange` (HttpOnly, SameSite=Lax,
-  `Path=/api/oauth/exchange`, 60 s, Secure when `AUTH_SERVICE_URL` is
-  https) to a random value whose SHA-256 is the ticket's `binding`.
-  `exchange` requires that cookie (constant-time compare) before it pops
-  the code, and clears it; a code presented without it is refused with
-  `INVALID_TOKEN` and stays usable by its own browser. Without this, an
-  attacker could finish their own sign-in, send the victim
-  `CLIENT_URL?code=<attacker's code>`, and sign the victim in as the
-  attacker. The client calls `exchange` with credentials from a same-site
-  origin listed in `CORS_ORIGINS`.
-- **Logout everywhere reaches pending sign-ins:** a password reset marks
-  the user (`session:revoked:user:{id}`, 5 min); `exchange` refuses a
-  ticket whose callback (`at`) came before that mark.
+### 8.1 Flow
+
+1. The client makes a `code_verifier` and calls
+   `GET oauth/:provider/start?code_challenge=<S256 of it>`.
+2. aham caches a single-use `state` with its own provider PKCE verifier, a
+   `nonce` and the client's challenge, and returns the provider URL as JSON.
+3. The provider redirects to aham's callback. aham consumes the `state`,
+   trades the provider code for an `id_token`, verifies it, resolves the user,
+   and redirects the client with a single-use exchange `code`.
+4. The client calls `POST oauth/exchange { code, code_verifier }` and gets the
+   session tokens.
+
+No cookies take part.
+
+### 8.2 Endpoints
+
+- **`start`** returns `{ ok: true, data: { redirect } }`, not a 302, so a
+  non-browser caller gets the URL as data. `code_challenge` is required (43
+  base64url characters). `code_challenge_method` may be omitted; only `S256`
+  is accepted (`plain` is a 422).
+- **`?redirect=<url>`** (optional) is where a successful callback lands. Its
+  origin must be in `OAUTH_REDIRECT_ORIGINS` (default: `CLIENT_URL`'s origin),
+  else 400 `OAUTH_REDIRECT_NOT_ALLOWED`. Errors always go to
+  `CLIENT_URL?error=<KEY>`.
+- **Provider errors:** `?error=access_denied` gives `OAUTH_CANCELLED`; any
+  other provider error, or a missing `code`, gives `OAUTH_PROVIDER_ERROR`.
+  The state is consumed first.
+- **`exchange`** takes `{ code, code_verifier }`. An unknown, expired or used
+  code, or a wrong verifier, is 401 `INVALID_TOKEN`. A wrong verifier does not
+  consume the code.
+
+### 8.3 Cache entries
+
+| Key | Value | Lifetime |
+|---|---|---|
+| `oauth:state:{state}` | `{ provider, redirect, verifier, nonce, challenge }` | `OAUTH_STATE_TTL` (10 min) |
+| `oauth:exchange:{code}` | `{ userId, challenge, at }` | `OAUTH_CODE_TTL` (60 s) |
+| `oauth:exchange:used:{code}` | `{ familyId, challenge }` | `OAUTH_CODE_USED_TTL` (10 min) |
+
+No token is ever stored or put in a URL: the session is created at `exchange`.
+
+- **Code reuse (RFC 9700):** claiming the code, issuing the session and writing
+  the used marker are one transaction. A later or concurrent redemption of the
+  same code, with the right verifier, revokes that session family and
+  blocklists it. Without the verifier nothing is revoked, so a code read from
+  a log cannot sign anyone out. A client must therefore call `exchange` once
+  and never retry it.
+- **One lock per user:** refresh, exchange and every revoke lock the user row
+  first, so a revoke cannot miss a token another transaction is inserting.
+- **Logout everywhere reaches pending sign-ins:** a password reset marks the
+  user (`session:revoked:user:{id}`); `exchange` refuses a ticket whose
+  callback (`at`) came before the mark.
+
+### 8.4 ID token and user resolution
+
+- **ID token:** RS256 signature against the provider's JWKS, `iss`, `aud`
+  (our client id), `exp` (30 s clock tolerance), `nonce`, non-empty `sub`.
+  A bad token is `OAUTH_ID_TOKEN_INVALID`; unreachable keys are
+  `OAUTH_TOKEN_EXCHANGE_FAILED`. The userinfo endpoint is not called.
+- **Who signs in:** `sub` decides first. A linked `(provider, sub)` signs in
+  as that user, whatever email the provider reports now. Only a new identity
+  looks at the email (NFC, lowercased), and only if the provider marks it
+  verified (else `OAUTH_EMAIL_UNVERIFIED`): it links to that account or
+  creates one, in one transaction. Of two concurrent first sign-ins, the loser
+  retries once and signs in as the winner's user.
+- **Name:** stored for a new user only if it passes the signup `name` rules.
+- **Pending invites** for a newly created user's email are set to `expired`.
+
+### 8.5 Provider builder and rationale
+
+- `oauth$base.create(config)` is composition, not a class. Config:
+  `{ url: { authorize, token, jwks, redirect }, issuers, client: { id, secret },
+  scope, mapper: { profile(claims) } }`. Providers must be OpenID Connect.
+- **Why PKCE instead of cookies:** the earlier design bound the sign-in to the
+  browser with two cookies, which needed credentialed CORS and a client
+  same-site with aham, and did not work for non-browser clients. PKCE binds the
+  code to whoever holds the verifier.
+- **What the client must do:** a new verifier for every sign-in, kept where only
+  that browser can read it. This is the login-CSRF protection: an attacker's
+  `?code=` does not match the victim's verifier. aham cannot enforce this.
+
+### 8.6 Client helper
+
+```js
+const b64url = (bytes) =>
+  btoa(String.fromCharCode(...bytes))
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replaceAll('=', '');
+
+const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+const digest = await crypto.subtle.digest(
+  'SHA-256',
+  new TextEncoder().encode(verifier),
+);
+const challenge = b64url(new Uint8Array(digest));
+```
 
 ## 9. API surface
 
@@ -520,9 +524,9 @@ control — there is no separate email-verification step or endpoint.
 | `POST auth/password/forgot` | public | Always 200 (unknown email, or the email couldn't be sent) |
 | `POST auth/password/reset` | public | Revokes all sessions (refresh tokens and, on strict routes, access tokens); retires other reset links |
 | `POST auth/password/change` | protected (strict) | Leaves sessions alone |
-| `GET oauth/:provider/start` | public | Returns `{ ok: true, data: { redirect: <provider-url> } }` (JSON, no 302) and sets the `aham_oauth_state` cookie (call it with credentials); optional `?redirect=<url>` sets where the callback lands on success — its origin must be in `OAUTH_REDIRECT_ORIGINS`, else 400 `OAUTH_REDIRECT_NOT_ALLOWED` |
-| `GET oauth/:provider/callback` | public | Needs the state cookie from `start`. Redirects to the `redirect` given at `start` (else `CLIENT_URL`) with `?code=...`; failures (including `?error=` from the provider and a missing `code`) always redirect to `CLIENT_URL?error=...` |
-| `POST oauth/exchange` | public | One-time code → real tokens (minted now); needs the `aham_oauth_exchange` cookie set by the callback in the same browser (call it with credentials), else 401 `INVALID_TOKEN` |
+| `GET oauth/:provider/start` | public | `?code_challenge=` required; optional `redirect` (§8.2). Returns `{ redirect: <provider-url> }` |
+| `GET oauth/:provider/callback` | public | Redirects with `?code=` or `?error=` (§8.2) |
+| `POST oauth/exchange` | public | `{ code, code_verifier }` → tokens (§8.3) |
 | `GET user/me` | protected | Full profile minus `hash` |
 | `POST user/change/username` | protected (strict) | `{ username }`; set-once, 409 if already set |
 | `POST session/refresh` | public | Refresh token in **request body**, not a cookie — chosen so non-browser consumers (mobile apps, other backend services) can use it too; this was a default made without explicit confirmation and flagged as such at the time |
@@ -553,19 +557,17 @@ Error registry (key → status):
 `USERNAME_ALREADY_EXISTS`(409), `USERNAME_ALREADY_SET`(409),
 `VERIFICATION_TOKEN_INVALID`(401), `INVITE_TOKEN_INVALID`(401),
 `INVITE_ALREADY_PENDING`(409), `OAUTH_STATE_MISMATCH`(401),
-`OAUTH_TOKEN_EXCHANGE_FAILED`(502), `OAUTH_PROFILE_FETCH_FAILED`(502),
+`OAUTH_TOKEN_EXCHANGE_FAILED`(502), `OAUTH_ID_TOKEN_INVALID`(502),
 `OAUTH_EMAIL_UNVERIFIED`(403), `OAUTH_PROVIDER_UNKNOWN`(404),
 `EMAIL_SEND_FAILED`(502), `OAUTH_REDIRECT_NOT_ALLOWED`(400),
-`OAUTH_PROVIDER_ERROR`(400).
+`OAUTH_PROVIDER_ERROR`(400), `OAUTH_CANCELLED`(400).
 
 ## 11. CORS
 
 `CORS_ORIGINS` env var: comma-separated allowlist, or the literal `*` to
 allow any origin (credentials are then not allowed). The default outside
 production is `CLIENT_URL`'s origin. In production `CORS_ORIGINS` is
-required and `*` fails boot: the OAuth `start` and `exchange` calls need
-credentials (their cookies), so with `*` every sign-in would fail. An
-explicit `*` outside production boots with a warning.
+required and `*` fails boot. OAuth needs no credentialed requests (§8).
 
 ## 12. Config
 
@@ -583,20 +585,28 @@ dev defaults are off: `AUTH_SERVICE_URL`, `CLIENT_URL`,
 fails boot with the full list of problems (including URLs that don't
 parse), instead of booting healthy and failing on the first request.
 
-**Durations:** token lifetimes that aren't a plain day-count are given as a
-compact string — `<integer><unit>`, unit one of `s m h d w y` (no months,
-no long-form words), e.g. `10s`, `1d`, `1w`, `10y`. `1y` is exactly `365d`.
-`duration.toSeconds()` from `@rniverse/utils` parses it to seconds; `config.invite.ttl` returns
-that number. `ACCESS_TOKEN_TTL` keeps its own raw string (parsed by `jose`),
-`REFRESH_TOKEN_TTL_DAYS` stays a bare integer.
+**Lifetimes** are compact strings, `<integer><unit>`, unit one of
+`s m h d w y` (`1y` is 365 days). `config.ttl.*` returns seconds, and
+`validateConfig()` reads all of them at boot.
 
-**Invite:** `INVITE_TOKEN_TTL` (default `1d`) → `config.invite.ttl`
-(seconds).
+| Env var | Default | Bounds |
+|---|---|---|
+| `INVITE_TTL` | `1d` | at most 90d |
+| `PASSWORD_RESET_TTL` | `1h` | at most 1d |
+| `ACCESS_TOKEN_TTL` | `15m` | at most 12h |
+| `REFRESH_TOKEN_TTL` | `30d` | 1d to 90d |
+| `FAMILY_BLOCKLIST_TTL` | `1d` | access token + 60 s to 90d |
+| `OAUTH_STATE_TTL` | `10m` | 60s to 30m |
+| `OAUTH_CODE_TTL` | `60s` | 10s to 10m |
+| `OAUTH_CODE_USED_TTL` | `10m` | `OAUTH_CODE_TTL` to 1d |
+
+`INVITE_TOKEN_TTL` and `REFRESH_TOKEN_TTL_DAYS` were renamed. Boot fails while
+either is set, so an old value is never silently ignored.
 
 **Shape:** related env vars are grouped into nested objects rather than
 flat, prefixed properties — `config.url.{auth,client}` (was
 `authServiceURL`/`clientURL`), `config.jwt.key.{private,public,id}` and
-`config.jwt.ttl.{accessToken,refreshToken}` (was flat `jwt.privateKey` /
+`config.ttl.*` (was flat `jwt.privateKey` /
 `jwt.publicKey` / `jwt.keyId` / `jwt.accessTokenTtl` /
 `jwt.refreshTokenTtlDays`), `config.google.client.{id,secret}` (was
 `google.clientId`/`google.clientSecret`; `google.redirectURI` stays flat —

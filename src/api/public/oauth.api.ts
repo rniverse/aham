@@ -5,60 +5,15 @@ import { schema$oauth } from '@schema/api/oauth.schema';
 import { AppError, service$auth } from '@services';
 import { metaOf, ok } from '@utils';
 
-/**
- * Two HttpOnly, SameSite=Lax cookies bind a sign-in to the browser that
- * started it:
- * - `aham_oauth_state`, set at /start and required (and cleared) at the
- *   callback: the callback only accepts the state this browser was given.
- * - `aham_oauth_exchange`, set by the callback alongside the one-time code
- *   and required (and cleared) at /exchange: the code only works in the
- *   browser it was issued to, so an attacker can't hand a victim a code from
- *   the attacker's own sign-in.
- * Lax lets the first ride along on the provider's top-level redirect back,
- * and the second on the client's same-site `fetch(…, { credentials:
- * 'include' })`. Both are Secure when AUTH_SERVICE_URL is https.
- */
-const STATE_COOKIE = 'aham_oauth_state';
-const STATE_COOKIE_PATH = '/api/oauth';
-const STATE_COOKIE_MAX_AGE_SECONDS = 60 * 10; // matches the state's cache TTL
-const EXCHANGE_COOKIE = 'aham_oauth_exchange';
-const EXCHANGE_COOKIE_PATH = '/api/oauth/exchange';
-const EXCHANGE_COOKIE_MAX_AGE_SECONDS = 60; // matches the code's cache TTL
-
-/** Cookie attributes shared by both cookies; Secure follows the scheme. */
-const __cookieBase = () => ({
-	httpOnly: true,
-	secure: new URL(config.url.auth).protocol === 'https:',
-	sameSite: 'lax' as const,
-});
-
-/**
- * An expired, empty cookie with the same path it was set with: a plain
- * `remove()` sends `Path=/`, which doesn't match and clears nothing.
- */
-const __cleared = (path: string) => ({
-	...__cookieBase(),
-	value: '',
-	path,
-	maxAge: 0,
-});
-
-const __value = (raw: unknown) =>
-	typeof raw === 'string' && raw !== '' ? raw : undefined;
-
+// A sign-in is bound to the client that started it by PKCE: `start` takes the
+// client's code_challenge, `exchange` requires the matching code_verifier.
 export const oauthAPI = new Elysia({ prefix: '/oauth' })
 	.get(
 		'/:provider/start',
-		async ({ params, query, cookie }) => {
-			const { url, state } = await service$auth.oauth.start(
-				params.provider,
-				query.redirect,
-			);
-			cookie[STATE_COOKIE].set({
-				...__cookieBase(),
-				value: state,
-				path: STATE_COOKIE_PATH,
-				maxAge: STATE_COOKIE_MAX_AGE_SECONDS,
+		async ({ params, query }) => {
+			const { url } = await service$auth.oauth.start(params.provider, {
+				redirect: query.redirect,
+				challenge: query.code_challenge,
 			});
 			return ok({ redirect: url });
 		},
@@ -66,27 +21,12 @@ export const oauthAPI = new Elysia({ prefix: '/oauth' })
 	)
 	.get(
 		'/:provider/callback',
-		async ({ params, query, cookie, request, server, redirect }) => {
-			const binding = __value(cookie[STATE_COOKIE].value);
-			// One attempt per cookie, whatever the outcome.
-			cookie[STATE_COOKIE].set(__cleared(STATE_COOKIE_PATH));
+		async ({ params, query, redirect }) => {
 			try {
 				const result = await service$auth.oauth.callback(
 					params.provider,
-					{
-						code: query.code,
-						state: query.state,
-						error: query.error,
-						binding,
-					},
-					metaOf(server, request),
+					query,
 				);
-				cookie[EXCHANGE_COOKIE].set({
-					...__cookieBase(),
-					value: result.binding,
-					path: EXCHANGE_COOKIE_PATH,
-					maxAge: EXCHANGE_COOKIE_MAX_AGE_SECONDS,
-				});
 				const base = result.redirect ?? config.url.client;
 				const url = new URL(base);
 				url.searchParams.set('code', result.code);
@@ -107,11 +47,11 @@ export const oauthAPI = new Elysia({ prefix: '/oauth' })
 	)
 	.post(
 		'/exchange',
-		async ({ body, cookie }) => {
-			const binding = __value(cookie[EXCHANGE_COOKIE].value);
-			// One attempt per cookie, whatever the outcome.
-			cookie[EXCHANGE_COOKIE].set(__cleared(EXCHANGE_COOKIE_PATH));
-			const data = await service$auth.oauth.exchange(body.code, binding);
+		async ({ body, request, server }) => {
+			const data = await service$auth.oauth.exchange(
+				{ code: body.code, verifier: body.code_verifier },
+				metaOf(server, request),
+			);
 			return ok(data);
 		},
 		schema$oauth.exchange,

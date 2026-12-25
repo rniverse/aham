@@ -3,8 +3,10 @@ import { cache_entries } from '@db/schema';
 import { and, eq, gt, inArray, lte } from '@rniverse/connectors/drizzle';
 import { log } from '@rniverse/utils/logger';
 
-async function get(key: string) {
-	const client = pg();
+/** The client, or a transaction, that a write joins. */
+type Executor = Pick<ReturnType<typeof pg>, 'select' | 'insert' | 'delete'>;
+
+async function get(key: string, client: Executor = pg()) {
 	const [row] = await client
 		.select()
 		.from(cache_entries)
@@ -15,8 +17,12 @@ async function get(key: string) {
 	return row ? row.value : null;
 }
 
-async function set(key: string, value: string, ttlSeconds: number) {
-	const client = pg();
+async function set(
+	key: string,
+	value: string,
+	ttlSeconds: number,
+	client: Executor = pg(),
+) {
 	const expires_at = new Date(Date.now() + ttlSeconds * 1000);
 	await client
 		.insert(cache_entries)
@@ -66,8 +72,7 @@ async function acquire(key: string, value: string, ttlSeconds: number) {
 }
 
 // Atomically deletes and returns a non-expired entry — one round trip vs. get + del.
-async function pop(key: string) {
-	const client = pg();
+async function pop(key: string, client: Executor = pg()) {
 	const [row] = await client
 		.delete(cache_entries)
 		.where(

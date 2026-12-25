@@ -10,6 +10,7 @@
 		"db:main": "drizzle-kit --config drizzle.config.ts",
 		"dbsync:main": "source .env && rm -rf src/db/migrations && bun run db:main introspect && bun run db:main generate && bun run db:main migrate",
 		"generate-keys": "bun run src/scripts/generate-keys.ts",
+		"oauth:smoke": "bun run src/scripts/oauth-smoke.ts",
 		"db:test:setup": "bun run src/scripts/setup-test-db.ts",
 		"pretest": "bun run db:main generate && bun run db:test:setup",
 		"test": "NODE_ENV=test bun test",

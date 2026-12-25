@@ -12,11 +12,12 @@ export type AccessTokenPayload = {
 };
 
 async function sign(payload: AccessTokenPayload) {
+	const now = Math.floor(Date.now() / 1000);
 	return new jose.SignJWT(payload)
 		.setProtectedHeader({ alg: 'RS256', kid: config.jwt.key.id })
-		.setIssuedAt()
+		.setIssuedAt(now)
 		.setIssuer(config.url.auth)
-		.setExpirationTime(config.jwt.ttl.accessToken)
+		.setExpirationTime(now + config.ttl.ACCESS_TOKEN)
 		.sign(privateKey);
 }
 
@@ -33,8 +34,12 @@ async function jwks() {
  */
 function pkce() {
 	const verifier = randomToken(32); // base64url, 43 chars
-	const challenge = createHash('sha256').update(verifier).digest('base64url');
-	return { verifier, challenge };
+	return { verifier, challenge: challenge(verifier) };
+}
+
+/** PKCE S256 (RFC 7636 4.2): base64url(sha256(verifier)), no padding. */
+function challenge(verifier: string) {
+	return createHash('sha256').update(verifier).digest('base64url');
 }
 
 /** Constant-time string equality (for comparing secrets such as `state`). */
@@ -48,6 +53,7 @@ export const utils$token = {
 	sign,
 	jwks,
 	pkce,
+	challenge,
 	same,
 	random: randomToken,
 	digest: sha256hex,

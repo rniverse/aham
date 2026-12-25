@@ -29,9 +29,9 @@ bun run dev
 | `POST /api/auth/password/forgot` | public | Issues a password-reset token; always 200 (unknown email, or the email couldn't be sent) |
 | `POST /api/auth/password/reset` | public | Resets password, revokes **all** sessions (refresh tokens, and access tokens on strict routes); older reset links stop working |
 | `POST /api/auth/password/change` | protected | Changes password, leaves other sessions alone; strict token check |
-| `GET /api/oauth/:provider/start` | public | Returns `{ ok: true, data: { redirect: <provider-url> } }` (JSON, no 302) and sets the `aham_oauth_state` cookie²; optional `?redirect=<url>` sets where the callback lands on success — its origin must be in `OAUTH_REDIRECT_ORIGINS` (default: `CLIENT_URL`'s origin), else 400 `OAUTH_REDIRECT_NOT_ALLOWED` |
-| `GET /api/oauth/:provider/callback` | public | Handles the provider callback (needs the state cookie), sets the `aham_oauth_exchange` cookie² and redirects to the `redirect` given at `start` (else `CLIENT_URL`) with `?code=...`; failures — including a cancelled sign-in (`?error=` from the provider, `OAUTH_PROVIDER_ERROR`) — redirect to `CLIENT_URL?error=...` |
-| `POST /api/oauth/exchange` | public | `{ code }` → real tokens (the session is created here; nothing token-like is stored under the code). Needs the `aham_oauth_exchange` cookie the callback set in the same browser², else 401 `INVALID_TOKEN`; a password reset between callback and exchange also gives 401 |
+| `GET /api/oauth/:provider/start` | public | `?code_challenge=<S256>` (required; `code_challenge_method`, if sent, must be `S256`) → `{ ok: true, data: { redirect: <provider-url> } }` (JSON, no 302). Optional `redirect=<url>` sets where the callback lands on success; its origin must be in `OAUTH_REDIRECT_ORIGINS` (default: `CLIENT_URL`'s origin), else 400 `OAUTH_REDIRECT_NOT_ALLOWED` |
+| `GET /api/oauth/:provider/callback` | public | Handles the provider callback, verifies the ID token and redirects to the `redirect` given at `start` (else `CLIENT_URL`) with `?code=...`. Failures redirect to `CLIENT_URL?error=...` (`OAUTH_CANCELLED` when the user cancels) |
+| `POST /api/oauth/exchange` | public | `{ code, code_verifier }` → tokens (the session is created here). A wrong verifier gives 401 and leaves the code usable. Redeeming a used code again, with its verifier, revokes the session it issued. A password reset between callback and exchange also gives 401 |
 | `GET /api/user/me` | protected | Current user profile |
 | `POST /api/user/change/username` | protected (strict) | `{ username }` → sets the username once; fails if already set |
 | `POST /api/session/refresh` | public | Rotates the refresh token; reusing an already-rotated one revokes the whole session family — except within 30 s of its rotation *and* presented from the same IP and User-Agent as the request that rotated it (another tab of the same browser), which only gets a 401 |
@@ -50,32 +50,33 @@ access token until it expires (15 min).
 ¹ `auth/invite` uses a *soft* guard: no token is fine (self-signup), a valid
 token attributes the invite to the caller, a bad token is treated as no token.
 
-² Two cookies tie a sign-in to the browser that started it (login-CSRF
-protection). Both are HttpOnly, SameSite=Lax, and Secure when
-`AUTH_SERVICE_URL` is https:
-- `aham_oauth_state` (`Path=/api/oauth`, 10 min), set by `start`, required
-  and cleared by the callback;
-- `aham_oauth_exchange` (`Path=/api/oauth/exchange`, 60 s), set by the
-  callback next to the code, required and cleared by `exchange`. A code
-  presented without it (say, an attacker's own code sent to a victim as
-  `CLIENT_URL?code=…`) is refused, and stays usable by its own browser.
+**Client flow (PKCE, RFC 7636).** No cookies and no credentialed requests.
+A client on another origin only has to be listed in `CORS_ORIGINS`.
 
-Google sign-ins also use PKCE (S256).
+1. Make a **new** `code_verifier` for every sign-in (43 random base64url
+   characters) and keep it where only this browser can read it (for example
+   `sessionStorage`). Compute `code_challenge = base64url(SHA-256(verifier))`.
+2. `fetch('<aham>/api/oauth/google/start?code_challenge=<challenge>')`, then
+   send the browser to `data.redirect`.
+3. The provider returns to aham's callback, which redirects to the client with
+   `?code=…` (or `?error=…`).
+4. Within 60 s (`OAUTH_CODE_TTL`), `POST <aham>/api/oauth/exchange` with
+   `{ "code": "…", "code_verifier": "…" }` → `{ accessToken, refreshToken }`.
+   Call it **once** per code and do not retry: a second call with the same
+   verifier counts as code reuse and ends the session the first one got.
 
-**Client flow.** Serve aham same-site with the client (e.g.
-`auth.example.com` and `app.example.com`) and list the client's origin in
-`CORS_ORIGINS` (outside production that is the default: `CLIENT_URL`'s
-origin; `*` fails boot in production because it allows no credentials).
-1. `fetch('<aham>/api/oauth/google/start', { credentials: 'include' })`,
-   then send the browser to `data.redirect`.
-2. The provider returns to aham's callback, which redirects to the client
-   with `?code=…` (or `?error=…`).
-3. `fetch('<aham>/api/oauth/exchange', { method: 'POST', credentials:
-   'include', headers: { 'content-type': 'application/json' }, body:
-   JSON.stringify({ code }) })` → `{ accessToken, refreshToken }`.
-   Within 60 s, from the same browser. One sign-in at a time per browser:
-   a second `start` (or callback) replaces the first one's cookie. Every origin in
-   `OAUTH_REDIRECT_ORIGINS` that runs step 3 must be in `CORS_ORIGINS`.
+The verifier is what protects against login CSRF: a code from someone else's
+sign-in does not match your verifier. A client that reuses one verifier, or
+takes it from the URL, loses that protection.
+
+**Smoke test against real Google** (needs a running aham and real
+`GOOGLE_*` settings): `bun run oauth:smoke`, or `bun run oauth:smoke -- --all`.
+
+## Upgrading
+
+`INVITE_TOKEN_TTL` is now `INVITE_TTL`, and `REFRESH_TOKEN_TTL_DAYS=30` is now
+`REFRESH_TOKEN_TTL=30d`. Boot fails while an old name is set.
+`ACCESS_TOKEN_TTL` takes `<integer><unit>` only, at most `12h`.
 
 ## Signup flow
 

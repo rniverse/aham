@@ -77,8 +77,7 @@ describe('validateConfig (boot-time check)', () => {
 			CORS_ORIGINS: undefined,
 		});
 		expect(() => validateConfig()).not.toThrow();
-		// CLIENT_URL's origin, not "*": the client's credentialed OAuth calls
-		// (start, exchange) work out of the box
+		// CLIENT_URL's origin, not "*"
 		expect(config.cors.origins).toEqual(['http://localhost:5173']);
 	});
 
@@ -91,11 +90,41 @@ describe('validateConfig (boot-time check)', () => {
 		expect(config.cors.origins).toEqual(['http://app.localhost:8080']);
 	});
 
-	it('CORS_ORIGINS="*" fails boot in production (no credentials ⇒ no OAuth sign-in)', () => {
+	it('CORS_ORIGINS="*" fails boot in production (any site could call aham)', () => {
 		withEnv({ ...PRODUCTION_ENV, CORS_ORIGINS: '*' });
 		expect(() => validateConfig()).toThrow(/CORS_ORIGINS[\s\S]*"\*"/);
 		withEnv({ ...PRODUCTION_ENV, CORS_ORIGINS: 'https://app.example.com, *' });
 		expect(() => validateConfig()).toThrow(/CORS_ORIGINS/);
+	});
+
+	for (const [old, next] of [
+		['INVITE_TOKEN_TTL', 'INVITE_TTL'],
+		['REFRESH_TOKEN_TTL_DAYS', 'REFRESH_TOKEN_TTL'],
+	]) {
+		it(`the renamed ${old} fails boot instead of being ignored`, () => {
+			withEnv({ [old]: '7' });
+			expect(() => validateConfig()).toThrow(
+				new RegExp(`${old} was renamed to ${next}`),
+			);
+		});
+	}
+
+	for (const [name, value] of [
+		['INVITE_TTL', 'soon'],
+		['REFRESH_TOKEN_TTL', '1h'],
+		['FAMILY_BLOCKLIST_TTL', '1m'],
+		['OAUTH_CODE_TTL', '1h'],
+	]) {
+		it(`rejects ${name}=${value} at boot`, () => {
+			withEnv({ [name]: value });
+			expect(() => validateConfig()).toThrow(/Invalid configuration/);
+		});
+	}
+
+	it('reads the lifetimes in seconds', () => {
+		withEnv({ REFRESH_TOKEN_TTL: '3d', INVITE_TTL: '2h' });
+		expect(config.ttl.REFRESH_TOKEN).toBe(259_200);
+		expect(config.ttl.INVITE).toBe(7_200);
 	});
 
 	it('an explicit CORS_ORIGINS="*" outside production still boots', () => {

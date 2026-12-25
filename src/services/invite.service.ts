@@ -28,7 +28,7 @@ const PENDING_INVITE_INDEX = 'invites_email_pending_unique';
  */
 async function create(input: { email: string; invitedBy: string | null }) {
 	const client = pg();
-	const expiresAt = date().add(config.invite.ttl, 'second').toDate();
+	const expiresAt = date().add(config.ttl.INVITE, 'second').toDate();
 
 	const user = await service$user.find({ email: input.email });
 	if (user) {

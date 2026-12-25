@@ -1,6 +1,34 @@
 # Changelog
 
-## Unreleased — review/hardening
+## Unreleased — PKCE client binding and ID token verification
+
+### Breaking
+- **OAuth clients use PKCE instead of cookies.** `GET
+  /api/oauth/:provider/start` requires `code_challenge` (S256), and `POST
+  /api/oauth/exchange` requires `code_verifier`. The `aham_oauth_state` and
+  `aham_oauth_exchange` cookies are gone. This replaces the cookie
+  instructions in the section below.
+- **Env renames:** `INVITE_TOKEN_TTL` to `INVITE_TTL`,
+  `REFRESH_TOKEN_TTL_DAYS` to `REFRESH_TOKEN_TTL` (with a unit, e.g. `30d`).
+  Boot fails while an old name is set.
+- **`INVITE_TTL` is capped** at `90d`; a longer value fails boot.
+- **`ACCESS_TOKEN_TTL` format:** `<integer><unit>` only (`15m`), at most
+  `12h`. Values like `900`, `15 minutes` or `1h30m` now fail boot.
+- **Error codes:** `OAUTH_PROFILE_FETCH_FAILED` is replaced by
+  `OAUTH_ID_TOKEN_INVALID` (same numeric code). A cancelled sign-in is now
+  `OAUTH_CANCELLED` (was `OAUTH_PROVIDER_ERROR`).
+
+### Security
+- The provider identity comes from a verified ID token (signature, issuer,
+  audience, expiry, nonce), not from the userinfo endpoint.
+- Redeeming a used exchange code again, with its verifier, revokes the session
+  family it issued.
+
+### Added
+- `PASSWORD_RESET_TTL`, `FAMILY_BLOCKLIST_TTL`, `OAUTH_STATE_TTL`,
+  `OAUTH_CODE_TTL`, `OAUTH_CODE_USED_TTL`; `bun run oauth:smoke`.
+
+## Review/hardening
 
 ### Security
 - **OAuth sign-in is decided by the provider account id, not the email.** A
